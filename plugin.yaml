@@ -1,0 +1,15 @@
+name: gpt56-ultracode
+version: 0.1.0-beta.1
+description: Finite profile-bound workflows lowered onto Hermes Kanban.
+author: Chan Park
+kind: standalone
+provides_tools:
+  - ultracode_workflow
+  - ultracode_node
+provides_hooks:
+  - pre_tool_call
+  - kanban_task_claimed
+  - kanban_task_completed
+  - kanban_task_blocked
+provides_commands:
+  - ultracode
