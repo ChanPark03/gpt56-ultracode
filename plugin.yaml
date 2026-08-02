@@ -1,5 +1,5 @@
 name: gpt56-ultracode-runtime
-version: 2.1.0
+version: 2.2.0
 description: Main-generated finite workflows with durable lifecycle, events, and run views.
 author: Chan Park
 kind: standalone

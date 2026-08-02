@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -2736,6 +2737,98 @@ def test_structured_block_uses_run_fence_and_surfaces_blocked(board):
     assert physical_rows(board, workflow_id)[0]["status"] == "blocked"
 
 
+def test_managed_dependency_block_stays_blocked_during_ready_recompute(board):
+    from hermes_cli import kanban_db as kb
+
+    workflow_id = create(valid_spec(), board)["workflow_id"]
+    row = physical_rows(board, workflow_id)[0]
+    claimed = claim(board, row)
+
+    result = runtime_module().block_current_node(
+        {"reason": "waiting for an external fixture", "kind": "dependency"},
+        task_id=row["id"],
+        expected_run_id=claimed.current_run_id,
+        board=board,
+    )
+    assert result["status"] == "BLOCKED"
+
+    conn = kb.connect(board=board)
+    try:
+        kb.recompute_ready(conn)
+        task_row = kb.get_task(conn, row["id"])
+    finally:
+        conn.close()
+    assert task_row is not None and task_row.status == "blocked"
+    assert runtime_module().status_workflow(workflow_id, board=board)["status"] == "BLOCKED"
+
+
+def test_workflow_watcher_returns_one_terminal_notification(board):
+    workflow_id = create(valid_spec(), board)["workflow_id"]
+    row = physical_rows(board, workflow_id)[0]
+    runtime = runtime_module()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        watcher = pool.submit(
+            runtime.wait_for_workflow,
+            workflow_id,
+            board=board,
+            interval_seconds=0.01,
+            timeout_seconds=2,
+        )
+        finish(
+            board,
+            row,
+            {"value": "ok", "verdict": "pass", "candidate_revision": "r1"},
+        )
+        runtime.reconcile(workflow_id, board=board)
+        notification = watcher.result(timeout=5)
+
+    assert notification["workflow_id"] == workflow_id
+    assert notification["watch_status"] == "terminal"
+    assert notification["status"] == "DONE"
+    assert notification["progress"] == {"done": 1, "total": 1}
+    assert notification["latest_event_id"] > 0
+    assert notification["terminal"] == {
+        "status": "DONE",
+        "reason": "all required logical nodes completed",
+    }
+
+
+def test_workflow_watcher_deadline_returns_attention(board):
+    workflow_id = create(valid_spec(), board)["workflow_id"]
+
+    notification = runtime_module().wait_for_workflow(
+        workflow_id,
+        board=board,
+        interval_seconds=0.01,
+        timeout_seconds=0.01,
+    )
+
+    assert notification["workflow_id"] == workflow_id
+    assert notification["watch_status"] == "attention"
+    assert notification["status"] == "RUNNING"
+    assert notification["attention"] == {
+        "kind": "watch_timeout",
+        "reason": "watch deadline reached while workflow remains RUNNING",
+    }
+
+
+def test_workflow_watcher_rejects_non_finite_timing(board):
+    workflow_id = create(valid_spec(), board)["workflow_id"]
+    row = physical_rows(board, workflow_id)[0]
+    finish(board, row, {"value": "ok", "verdict": "pass", "candidate_revision": "r1"})
+    runtime = runtime_module()
+    runtime.reconcile(workflow_id, board=board)
+
+    for kwargs in (
+        {"interval_seconds": float("nan"), "timeout_seconds": 1},
+        {"interval_seconds": float("inf"), "timeout_seconds": 1},
+        {"interval_seconds": 0.01, "timeout_seconds": float("nan")},
+        {"interval_seconds": 0.01, "timeout_seconds": float("inf")},
+    ):
+        with pytest.raises(runtime.WorkflowError, match="must be positive and finite"):
+            runtime.wait_for_workflow(workflow_id, board=board, **kwargs)
+
+
 def test_pre_tool_guard_only_applies_to_managed_tasks(board):
     workflow_id = create(valid_spec(), board)["workflow_id"]
     row = physical_rows(board, workflow_id)[0]
@@ -2944,6 +3037,7 @@ def test_plugin_registers_controller_node_commands_and_lifecycle_hooks(monkeypat
         def __init__(self):
             self.tools = {}
             self.commands = {}
+            self.cli_commands = {}
             self.hooks = {}
 
         def register_tool(self, name, toolset, schema, handler, **kwargs):
@@ -2951,6 +3045,9 @@ def test_plugin_registers_controller_node_commands_and_lifecycle_hooks(monkeypat
 
         def register_command(self, name, handler, **kwargs):
             self.commands[name] = (handler, kwargs)
+
+        def register_cli_command(self, name, **kwargs):
+            self.cli_commands[name] = kwargs
 
         def register_hook(self, name, handler):
             self.hooks[name] = handler
@@ -2970,6 +3067,7 @@ def test_plugin_registers_controller_node_commands_and_lifecycle_hooks(monkeypat
     assert os.environ["HERMES_GPT56_CODEX_HOME"] == str(WORKER_CODEX_HOME)
     assert set(ctx.tools) == {"ultracode_workflow", "ultracode_node"}
     assert set(ctx.commands) == {"ultracode", "gpt56-dynamyicworkflow"}
+    assert set(ctx.cli_commands) == {"ultracode"}
     assert {
         "pre_tool_call",
         "post_tool_call",
@@ -2992,7 +3090,7 @@ def test_plugin_manifest_is_minimal_and_valid():
 
     manifest = yaml.safe_load((PLUGIN / "plugin.yaml").read_text())
     assert manifest["name"] == "gpt56-ultracode-runtime"
-    assert manifest["version"] == "2.1.0"
+    assert manifest["version"] == "2.2.0"
     assert manifest["kind"] == "standalone"
     assert set(manifest["provides_tools"]) == {"ultracode_workflow", "ultracode_node"}
 
@@ -3011,7 +3109,7 @@ def test_dashboard_backend_and_desktop_run_view_are_wired(board):
     spec.loader.exec_module(module)
     paths = {route.path for route in module.router.routes}
     assert {"/health", "/workflows", "/workflows/{workflow_id}", "/workflows/{workflow_id}/events"} <= paths
-    assert manifest["version"] == "2.1.0"
+    assert manifest["version"] == "2.2.0"
     workflow_id = create(valid_spec(), board)["workflow_id"]
     status = runtime_module().status_workflow(workflow_id, board=board)
     result = subprocess.run(

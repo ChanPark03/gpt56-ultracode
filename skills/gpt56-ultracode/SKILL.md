@@ -15,6 +15,8 @@ Keep three layers distinct:
 2. Skill with runtime v2 plus its Desktop extension: a finite **Claude-style lifecycle executor** over existing Kanban tasks, links, runs, and events, implemented entirely outside the Hermes repo.
 3. Claude JavaScript syntax, binary, or API compatibility: intentionally not claimed.
 
+`hermes.ultracode/v1` is the workflow IR protocol identifier, not the plugin release version. Report both separately when version identity matters.
+
 Main generates a new workflow IR from the current request and evidence; the plugin never chooses a fixed worker count or canned topology. `agent()` and `parallel()` remain planning notation. `kind: "task"`, `kind: "map"`, `kind: "pipeline"`, and `kind: "loop"` are executable JSON IR compiled through `ultracode_workflow`. The plugin enforces the generated dependencies, item-streaming pipelines, bounded fan-out/loops, stop/restart, stale guards, and terminal state.
 
 Main is the only top-level orchestrator. Leaves never spawn. Project policy comes from the assigned context and applicable leaf skills, not this global skill.
@@ -100,6 +102,12 @@ ultracode_workflow(action="start", spec=<same JSON>, arguments=<same args>, appr
 
 Show the generated preview in tool progress. A node with `approval: "required"`, or any external/destructive/money/LIVE boundary, still waits for its existing explicit approval. Reusable definitions use `save`, `load`, `list_saved`, then `start(saved_name=..., arguments=..., approval_token=...)`. The approval token binds the exact immutable definition plus arguments. The returned root task ID is the `workflow_id`. Do not separately create/link managed Kanban cards; the executor owns lowering, attempts, and idempotency.
 
+### Background handoff and terminal return
+
+Immediately after `start`, launch exactly one `hermes ultracode watch <workflow_id> --board <board>` process with `terminal(background=true, notify_on_complete=true)`, then return control to the conversation. Do not call `process.wait`, manually poll status, or stream intermediate worker results into Main. A user message that arrives while the watcher runs is answered normally; the workflow remains independent.
+
+The watcher exits once with a terminal or attention envelope. Attention means approval/pause or the watcher's bounded safety deadline; on a deadline, call `ultracode_workflow(action="reconcile", workflow_id=...)` once and re-arm the same watcher only if the workflow remains nonterminal. Otherwise call `status` once, then either compile the next evidence-driven workflow and arm its watcher or produce the final synthesis. Never leave a terminal watcher notification as the last turn without a concise user-visible result. This matches the public workflow behavior: background execution, a responsive session, intermediate state outside conversation context, and one report at the end.
+
 ### Hard fail: never downgrade a named workflow to raw Kanban
 
 Loading this skill proves policy availability only; it does **not** prove that the current Main process loaded the active plugin implementation. Before the first mutating node, require one read-only live `ultracode_workflow(status|reconcile)` probe through the registered tool handler. A plugin listed as enabled on disk is insufficient because an already-running Main may retain a stale module or tool-handler signature.
@@ -132,7 +140,7 @@ ultracode_workflow(action="cancel", workflow_id=..., reason=...)
 
 `status`, `events`, `list`, `load`, `preview`, and `health` are read-only. `reconcile` is the explicit recovery trigger. `pause` blocks new dispatch while in-flight leaves may finish. Ready cards are held with an atomic ready-only/no-run/no-claim CAS; if a dispatcher claim wins, control rereads the running card and stays pending until the birth/termination rail is proven. `stop` terminates selected/all in-flight leaves, records a checkpointed attempt boundary, and preserves completed result digests. A `running` card without a registered PID remains `STOP_PENDING` across the claim→spawn barrier. The per-run wrapper then records its parent PID in an owned mode-0400 birth handoff marker before app-server launch; the plugin opens that marker without following symlinks, binds it to durable claim/spawn events and the exact process create-time, and persists the identity for the run. Control also requires exact task/run/claim-lock process markers, snapshots that worker and its descendants, and proves both a complete process inventory and every captured birth identity extinct before recording `STOPPED`; marker mismatch, PID reuse, `AccessDenied`/inventory uncertainty, surviving descendants, or hold-CAS uncertainty remains pending. `resume` releases a pause; `restart` creates a fresh attempt only for stopped work while reusing completed nodes and workspaces. `approve` binds the exact node and scope. `cancel` preserves completed results and archives only unfinished cards; an uncertain live worker stays `CANCEL_PENDING`, and `CANCELLED` is idempotent only after actionable cards and owned workers are zero.
 
-The Desktop `Ultracode Runs` pane polls the authenticated plugin API every two seconds, displays node/progress/token/event state, exposes pause/stop/resume/restart/cancel, and raises terminal notifications. The append-only Kanban event journal survives process and Desktop reloads.
+The Desktop `Ultracode Runs` pane polls the authenticated plugin API every two seconds, displays node/progress/token/event state, exposes pause/stop/resume/restart/cancel, and raises terminal notifications. Main uses the separate one-shot CLI watcher above rather than polling inside the model turn. The append-only Kanban event journal survives process and Desktop reloads.
 
 At session start, reconcile unfinished workflows that the user explicitly resumes; do not silently revive unrelated or terminal work.
 

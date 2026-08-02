@@ -39,6 +39,7 @@ save_workflow = _runtime.save_workflow
 start_workflow = _runtime.start_workflow
 status_workflow = _runtime.status_workflow
 workflow_events = _runtime.workflow_events
+wait_for_workflow = _runtime.wait_for_workflow
 
 
 CONDITION_SCHEMA = {
@@ -390,6 +391,32 @@ def command_handler(raw: str = "") -> str:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
 
 
+def _watch_cli(args: Any) -> int:
+    try:
+        result = wait_for_workflow(
+            args.workflow_id,
+            board=args.board,
+            interval_seconds=args.interval_seconds,
+            timeout_seconds=args.timeout_seconds,
+        )
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), file=sys.stderr)
+        return 2
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+def _setup_cli(parser: Any) -> None:
+    parser.set_defaults(func=lambda _args: (parser.print_help(), 0)[1])
+    commands = parser.add_subparsers(dest="ultracode_command")
+    watch = commands.add_parser("watch", help="Wait for one workflow wake-up event")
+    watch.add_argument("workflow_id")
+    watch.add_argument("--board")
+    watch.add_argument("--interval-seconds", type=float, default=1.0)
+    watch.add_argument("--timeout-seconds", type=float)
+    watch.set_defaults(func=_watch_cli)
+
+
 def _configure_worker_runtime() -> None:
     root = Path(__file__).resolve().parent
     wrapper_dir = root / "runtime-assets/bin/gpt56-codex"
@@ -432,6 +459,12 @@ def register(ctx) -> None:
         command_handler,
         description="Compatibility alias for /ultracode",
     )
+    if callable(getattr(ctx, "register_cli_command", None)):
+        ctx.register_cli_command(
+            "ultracode",
+            help="Control Ultracode workflows",
+            setup_fn=_setup_cli,
+        )
     ctx.register_hook("pre_tool_call", pre_tool_call)
     ctx.register_hook("post_tool_call", post_tool_call)
     ctx.register_hook("pre_llm_call", leaf_context)

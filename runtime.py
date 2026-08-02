@@ -71,6 +71,8 @@ PROFILE_MODES = {
     "codexsolreviewer": {"review"},
 }
 WORKSPACE_KINDS = {"scratch", "dir", "worktree"}
+FINAL_STATUSES = {"DONE", "NO_PROGRESS", "SAFETY_CAP", "CANCELLED", "BLOCKED", "STOPPED"}
+ATTENTION_STATUSES = {"WAITING_APPROVAL", "PAUSED"}
 
 CONTROL_TOOLS = {
     "ultracode_node",
@@ -2471,6 +2473,64 @@ def status_workflow(workflow_id: str, *, board: str | None = None) -> dict[str, 
         conn.close()
 
 
+def wait_for_workflow(
+    workflow_id: str,
+    *,
+    board: str | None = None,
+    interval_seconds: float = 1.0,
+    timeout_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Wait outside the conversation and return one compact wake-up event."""
+    if (
+        isinstance(interval_seconds, bool)
+        or not isinstance(interval_seconds, (int, float))
+        or not math.isfinite(interval_seconds)
+        or interval_seconds <= 0
+    ):
+        raise WorkflowError("interval_seconds must be positive and finite")
+    if timeout_seconds is not None and (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds <= 0
+    ):
+        raise WorkflowError("timeout_seconds must be positive and finite")
+
+    status = status_workflow(workflow_id, board=board)
+    if timeout_seconds is None:
+        remaining = int(status["budget"]["max_elapsed_seconds"]) - int(status["elapsed_seconds"])
+        timeout_seconds = max(1, remaining) + 30
+    deadline = time.monotonic() + timeout_seconds
+
+    while True:
+        state = str(status["status"])
+        deadline_reached = time.monotonic() >= deadline
+        if state in FINAL_STATUSES | ATTENTION_STATUSES or deadline_reached:
+            attention = None
+            if state in ATTENTION_STATUSES:
+                attention = {"kind": "workflow_attention", "reason": state}
+            elif deadline_reached and state not in FINAL_STATUSES:
+                attention = {
+                    "kind": "watch_timeout",
+                    "reason": f"watch deadline reached while workflow remains {state}",
+                }
+            notification = _redact(
+                {
+                    "workflow_id": workflow_id,
+                    "watch_status": "terminal" if state in FINAL_STATUSES else "attention",
+                    "status": state,
+                    "progress": status["progress"],
+                    "latest_event_id": status["latest_event_id"],
+                    "terminal": status["terminal"],
+                    "attention": attention,
+                }
+            )
+            assert isinstance(notification, dict)
+            return notification
+        time.sleep(interval_seconds)
+        status = status_workflow(workflow_id, board=board)
+
+
 def lifecycle_observe(task_id: str = "", board: str | None = None, **event: Any) -> dict[str, Any]:
     """Advance managed runs after committed Kanban lifecycle transitions."""
     if not task_id:
@@ -3185,11 +3245,16 @@ def block_current_node(
         if not isinstance(workflow_id, str):
             raise WorkflowError("managed packet is missing workflow identity")
         _load_root(conn, workflow_id)
+        # Core dependency blocks become parent-gated ``todo`` cards. A managed
+        # node is already past its IR parents, so that would immediately
+        # redispatch a parent-free external dependency. Keep the physical card
+        # sticky while preserving the worker's original kind in uc_node_blocked.
+        core_kind = "needs_input" if kind == "dependency" else kind
         blocked = kb.block_task(
             conn,
             task_id,
             reason=reason.strip(),
-            kind=kind,
+            kind=core_kind,
             expected_run_id=expected_run_id,
         )
         if not blocked:

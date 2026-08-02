@@ -50,7 +50,7 @@ class RecordingContext:
 def test_standalone_distribution_contract() -> None:
     manifest = yaml.safe_load((ROOT / "plugin.yaml").read_text())
     assert manifest["name"] == "gpt56-ultracode-runtime"
-    assert manifest["version"] == "2.1.0"
+    assert manifest["version"] == "2.2.0"
     assert manifest["provides_commands"] == ["ultracode", "gpt56-dynamyicworkflow"]
     assert (ROOT / "README.md").is_file()
     assert (ROOT / "LICENSE").is_file()

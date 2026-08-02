@@ -30,6 +30,7 @@ Start a fresh Hermes session after enabling it. The plugin registers the bundled
 The optional `desktop/plugin.js` installs under `$HERMES_HOME/desktop-plugins/gpt56-ultracode-runtime/plugin.js`; `after-install.md` contains the profile-aware copy command. It remains off until enabled in Desktop Settings → Plugins.
 
 The plugin registers `/ultracode` and the spelling-preserved `/gpt56-dynamyicworkflow` alias.
+`hermes ultracode watch <workflow_id> --board <board>` emits one compact terminal/attention notification for a background run; a bounded watcher deadline is attention that callers reconcile and re-arm. Pair it with the terminal tool's completion notification instead of polling from the conversation.
 
 ## Execution policy
 

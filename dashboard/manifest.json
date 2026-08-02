@@ -3,7 +3,7 @@
   "label": "Ultracode Runtime API",
   "description": "Durable workflow event journal and control API for the Desktop run view.",
   "icon": "Workflow",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "entry": "../desktop/plugin.js",
   "api": "plugin_api.py"
 }
