@@ -1,0 +1,9 @@
+{
+  "name": "gpt56-ultracode-runtime",
+  "label": "Ultracode Runtime API",
+  "description": "Durable workflow event journal and control API for the Desktop run view.",
+  "icon": "Workflow",
+  "version": "2.1.0",
+  "entry": "../desktop/plugin.js",
+  "api": "plugin_api.py"
+}

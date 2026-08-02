@@ -2,15 +2,31 @@
 
 The plugin is installed but remains disabled by default.
 
-To make the bundled skill discoverable by its bare name and enable the plugin:
+Enable the plugin; it registers the bundled skill automatically:
 
 ```bash
+hermes plugins enable gpt56-ultracode-runtime
+
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
-mkdir -p "$HERMES_HOME/skills"
-test ! -e "$HERMES_HOME/skills/gpt56-ultracode"
-ln -s "$HERMES_HOME/plugins/gpt56-ultracode/skills/gpt56-ultracode" \
-  "$HERMES_HOME/skills/gpt56-ultracode"
-hermes plugins enable gpt56-ultracode
+PLUGIN_DIR="$HERMES_HOME/plugins/gpt56-ultracode-runtime"
+python "$PLUGIN_DIR/scripts/install_runtime.py"
+for profile in codexluna codexterra codexsolwriter codexsolreviewer; do
+  hermes -p "$profile" plugins enable gpt56-ultracode-runtime
+done
+test -f "$PLUGIN_DIR/desktop/plugin.js" || PLUGIN_DIR="$HERMES_HOME/plugins/gpt56-ultracode"
+install -d "$HERMES_HOME/desktop-plugins/gpt56-ultracode-runtime"
+install -m 0644 "$PLUGIN_DIR/desktop/plugin.js" \
+  "$HERMES_HOME/desktop-plugins/gpt56-ultracode-runtime/plugin.js"
 ```
 
-Start a fresh Hermes session after enabling it.
+Start a fresh Hermes session after enabling it, then use `/ultracode` or `/gpt56-dynamyicworkflow`. Enable the optional Desktop pane in Settings → Plugins.
+
+Rollback the runtime wiring before removing or downgrading the plugin:
+
+```bash
+python "$PLUGIN_DIR/scripts/install_runtime.py" --remove
+for profile in codexluna codexterra codexsolwriter codexsolreviewer; do
+  hermes -p "$profile" plugins disable gpt56-ultracode-runtime
+done
+hermes plugins disable gpt56-ultracode-runtime
+```

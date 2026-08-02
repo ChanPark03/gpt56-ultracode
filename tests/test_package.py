@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -45,16 +49,17 @@ class RecordingContext:
 
 def test_standalone_distribution_contract() -> None:
     manifest = yaml.safe_load((ROOT / "plugin.yaml").read_text())
-    assert manifest["name"] == "gpt56-ultracode"
-    assert manifest["version"] == "0.1.0-beta.1"
-    assert manifest["provides_commands"] == ["ultracode"]
+    assert manifest["name"] == "gpt56-ultracode-runtime"
+    assert manifest["version"] == "2.1.0"
+    assert manifest["provides_commands"] == ["ultracode", "gpt56-dynamyicworkflow"]
     assert (ROOT / "README.md").is_file()
     assert (ROOT / "LICENSE").is_file()
 
     context = RecordingContext()
     _load_plugin().register(context)
     assert context.tools == ["ultracode_workflow", "ultracode_node"]
-    assert context.commands == ["ultracode"]
+    assert context.commands == ["ultracode", "gpt56-dynamyicworkflow"]
+    assert set(context.hooks) == set(manifest["provides_hooks"])
     assert context.skills == {
         "gpt56-ultracode": ROOT / "skills" / "gpt56-ultracode" / "SKILL.md"
     }
@@ -62,7 +67,6 @@ def test_standalone_distribution_contract() -> None:
     forbidden = [
         "/" + "Users/chanpark",
         "~/" + ".hermes/bin/gpt56-codex/codex",
-        "gpt56-" + "dynamyicworkflow",
     ]
     for path in ROOT.rglob("*"):
         if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts:
@@ -71,3 +75,51 @@ def test_standalone_distribution_contract() -> None:
         assert not [needle for needle in forbidden if needle in text], path
 
     assert "__pycache__/" in (ROOT / ".gitignore").read_text()
+
+
+def test_runtime_installer_wires_and_removes_profiles(tmp_path) -> None:
+    home = tmp_path / ".hermes"
+    plugin = home / "plugins" / "gpt56-ultracode-runtime"
+    shutil.copytree(
+        ROOT,
+        plugin,
+        ignore=shutil.ignore_patterns(".git", ".pytest_cache", "__pycache__", "*.pyc"),
+    )
+    auth = tmp_path / ".codex" / "auth.json"
+    auth.parent.mkdir()
+    auth.write_text("{}")
+    auth.chmod(0o600)
+    for profile in ("alpha", "beta"):
+        profile_home = home / "profiles" / profile
+        profile_home.mkdir(parents=True)
+        (profile_home / "config.yaml").write_text("plugins:\n  enabled: []\n")
+    environment = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "HERMES_HOME": str(home),
+    }
+    command = [
+        sys.executable,
+        str(plugin / "scripts" / "install_runtime.py"),
+        "--profiles",
+        "alpha,beta",
+    ]
+    installed = subprocess.run(command, env=environment, check=True, capture_output=True, text=True)
+    assert json.loads(installed.stdout)["action"] == "install"
+    assert (plugin / "runtime-assets/codex-ultracode-home/auth.json").resolve() == auth
+    for profile in ("alpha", "beta"):
+        link = home / "profiles" / profile / "plugins" / "gpt56-ultracode-runtime"
+        assert link.is_symlink() and link.resolve() == plugin
+    removed = subprocess.run(
+        [*command, "--remove"],
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(removed.stdout)["action"] == "remove"
+    assert not (plugin / "runtime-assets/codex-ultracode-home/auth.json").exists()
+    assert not any(
+        (home / "profiles" / profile / "plugins" / "gpt56-ultracode-runtime").exists()
+        for profile in ("alpha", "beta")
+    )
