@@ -1,0 +1,129 @@
+#!/bin/sh
+set -eu
+
+real_codex=${HERMES_GPT56_REAL_CODEX:-"$HOME/.local/bin/codex"}
+if [ ! -x "$real_codex" ]; then
+  echo "gpt56-codex: set HERMES_GPT56_REAL_CODEX to the real Codex executable" >&2
+  exit 69
+fi
+
+profile=${HERMES_PROFILE:-}
+if [ -z "$profile" ] && [ -n "${HERMES_HOME:-}" ]; then
+  profile=${HERMES_HOME##*/}
+fi
+
+if [ "${1:-}" != "app-server" ]; then
+  exec "$real_codex" "$@"
+fi
+shift
+
+# ponytail: fixed worker map; add a case only when a new worker profile is commissioned.
+case "$profile" in
+  codexluna) model=gpt-5.6-luna; effort=max ;;
+  codexterra) model=gpt-5.6-terra; effort=xhigh ;;
+  codexsolwriter|codexsolreviewer) model=gpt-5.6-sol; effort=max ;;
+  *) exec "$real_codex" app-server "$@" ;;
+esac
+
+check_config_override() {
+  key=${1%%=*}
+  key=$(printf '%s' "$key" | tr -d '[:space:]')
+  case "$key" in
+    model|model_reasoning_effort|*.model|*.model_reasoning_effort)
+      echo "gpt56-codex: caller route override is forbidden: $key" >&2
+      exit 64
+      ;;
+  esac
+}
+
+expect_config=0
+for arg in "$@"; do
+  if [ "$expect_config" -eq 1 ]; then
+    check_config_override "$arg"
+    expect_config=0
+    continue
+  fi
+  case "$arg" in
+    -c|--config) expect_config=1 ;;
+    -c=*|--config=*) check_config_override "${arg#*=}" ;;
+    -c?*) check_config_override "${arg#-c}" ;;
+  esac
+done
+
+run_home=
+codex_pid=
+cleanup_run_home() {
+  if [ -n "$run_home" ] && [ -d "$run_home" ] && [ ! -L "$run_home" ]; then
+    rm -rf "$run_home"
+  fi
+}
+forward_signal() {
+  if [ -n "$codex_pid" ]; then
+    kill -TERM "$codex_pid" 2>/dev/null || true
+  fi
+}
+
+if [ -n "${HERMES_KANBAN_TASK:-}" ]; then
+  script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+  template_home=${HERMES_GPT56_CODEX_HOME:-"$script_dir/../../codex-ultracode-home"}
+  test -f "$template_home/AGENTS.md"
+  test -f "$template_home/config.toml"
+  test -e "$template_home/auth.json"
+  run_id=${HERMES_KANBAN_RUN_ID:-}
+  if [ -z "$run_id" ]; then
+    echo "gpt56-codex: HERMES_KANBAN_RUN_ID is required" >&2
+    exit 64
+  fi
+  case "${HERMES_KANBAN_TASK}-${run_id}" in
+    *[!A-Za-z0-9_.-]*)
+      echo "gpt56-codex: unsafe Kanban task/run identity" >&2
+      exit 64
+      ;;
+  esac
+  runs="$template_home/runs"
+  if [ -L "$runs" ]; then
+    echo "gpt56-codex: runs directory must not be a symlink" >&2
+    exit 66
+  fi
+  if [ ! -d "$runs" ]; then
+    mkdir -m 700 "$runs" 2>/dev/null || [ -d "$runs" ]
+  fi
+  if [ -L "$runs" ] || [ ! -d "$runs" ]; then
+    echo "gpt56-codex: invalid runs directory" >&2
+    exit 66
+  fi
+  run_home="$runs/${HERMES_KANBAN_TASK}-${run_id}"
+  umask 077
+  if ! mkdir -m 700 "$run_home"; then
+    echo "gpt56-codex: run home already exists: $run_home" >&2
+    exit 73
+  fi
+  trap cleanup_run_home EXIT
+  trap forward_signal HUP INT TERM
+  birth_tmp="$run_home/.worker-birth.$$"
+  printf '%s\n' "$PPID" > "$birth_tmp"
+  chmod 400 "$birth_tmp"
+  mv "$birth_tmp" "$run_home/.worker-birth"
+  cp "$template_home/config.toml" "$run_home/config.toml"
+  ln -s "$template_home/AGENTS.md" "$run_home/AGENTS.md"
+  auth_tmp="$run_home/.auth.json.$$"
+  cp "$template_home/auth.json" "$auth_tmp"
+  chmod 600 "$auth_tmp"
+  mv "$auth_tmp" "$run_home/auth.json"
+  export CODEX_HOME="$run_home"
+fi
+
+if [ -n "$run_home" ]; then
+  "$real_codex" \
+    -c "model=\"$model\"" \
+    -c "model_reasoning_effort=\"$effort\"" \
+    app-server "$@" <&0 &
+  codex_pid=$!
+  if wait "$codex_pid"; then status=0; else status=$?; fi
+  exit "$status"
+fi
+
+exec "$real_codex" \
+  -c "model=\"$model\"" \
+  -c "model_reasoning_effort=\"$effort\"" \
+  app-server "$@"
