@@ -220,7 +220,7 @@ WORKFLOW_SCHEMA = {
                 "enum": [
                     "preview", "save", "load", "list_saved", "start", "create",
                     "list", "events", "health", "status", "pause", "stop",
-                    "resume", "restart", "cancel", "approve", "reconcile",
+                    "resume", "restart", "cancel", "approve", "reconcile", "watch",
                 ],
             },
             "spec": WORKFLOW_SPEC_SCHEMA,
@@ -309,6 +309,10 @@ def workflow_handler(args: dict[str, Any], **_: Any) -> str:
             result = health(board=board)
         elif action == "status":
             result = status_workflow(_required(args, "workflow_id"), board=board)
+        elif action == "watch":
+            result = {"argv": ["hermes", "ultracode", "watch", _required(args, "workflow_id")]}
+            if board:
+                result["argv"].extend(["--board", board])
         elif action == "reconcile":
             workflow_id = args.get("workflow_id")
             result = reconcile(workflow_id, board=board) if workflow_id else reconcile_all(board=board)

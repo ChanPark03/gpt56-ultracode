@@ -369,6 +369,8 @@ def _validate_agent(
     goal_mode = node.get("goal_mode", False)
     if not isinstance(goal_mode, bool):
         raise WorkflowError(f"{label}.goal_mode must be boolean")
+    if goal_mode and mode != "read":
+        raise WorkflowError(f"{label}.goal_mode is allowed only in read mode")
     goal_max_turns = node.get("goal_max_turns")
     if goal_max_turns is not None:
         _positive_int(goal_max_turns, f"{label}.goal_max_turns", 50)
@@ -1085,6 +1087,7 @@ def _managed_rows(conn, workflow_id: str):
         # ponytail: bounded to <=1000 cards and indexed by task_id; switch to a
         # window query only if measured reconciliation time warrants it.
         "SELECT t.id, t.status, t.assignee, t.body, r.id AS run_id, r.metadata AS metadata, "
+        "r.summary AS summary, "
         "t.idempotency_key, t.current_run_id, t.max_runtime_seconds, t.created_at "
         "FROM tasks t LEFT JOIN task_runs r ON r.id = ("
         "SELECT MAX(r2.id) FROM task_runs r2 WHERE r2.task_id=t.id) "
@@ -1464,6 +1467,36 @@ def _result_view(rows_by_logical: dict[str, list[Any]], events=None) -> dict[str
                 "artifact_digests": {},
             }
     return results
+
+
+def _terminal_result(spec: dict[str, Any], rows_by_logical) -> dict[str, Any] | None:
+    dependencies = {
+        dependency
+        for node in spec["nodes"]
+        for dependency in node.get("needs", [])
+    }
+    sinks = [node["id"] for node in spec["nodes"] if node["id"] not in dependencies]
+    if len(sinks) != 1:
+        return None
+    logical_node = sinks[0]
+    done = [row for row in rows_by_logical.get(logical_node, []) if row["status"] == "done"]
+    if not done:
+        return None
+    row = done[-1]
+    completion = _metadata(row).get("ultracode")
+    if not isinstance(completion, dict) or not completion.get("output_digest"):
+        return None
+    summary = next(
+        (line.strip() for line in str(row["summary"] or "").splitlines() if line.strip()),
+        "",
+    )[:400]
+    return {
+        "logical_node": logical_node,
+        "task_id": row["id"],
+        "verdict": completion.get("verdict"),
+        "summary": summary,
+        "output_digest": completion["output_digest"],
+    }
 
 
 def _append_terminal(
@@ -2437,6 +2470,7 @@ def status_workflow(workflow_id: str, *, board: str | None = None) -> dict[str, 
             )
             status = "WAITING_APPROVAL" if waiting else "RUNNING"
         actionable = sum(row["status"] in {"ready", "running", "todo"} for row in rows)
+        results = _result_view(rows_by_logical, events)
         return {
             "workflow_id": workflow_id,
             "name": spec["name"],
@@ -2450,7 +2484,8 @@ def status_workflow(workflow_id: str, *, board: str | None = None) -> dict[str, 
                 "done": sum(value in {"done", "skipped"} for value in logical.values()),
                 "total": len(logical),
             },
-            "results": _result_view(rows_by_logical, events),
+            "results": results,
+            "terminal_result": _terminal_result(spec, rows_by_logical),
             "physical": [
                 {
                     "task_id": row["id"],
@@ -2522,6 +2557,7 @@ def wait_for_workflow(
                     "progress": status["progress"],
                     "latest_event_id": status["latest_event_id"],
                     "terminal": status["terminal"],
+                    "result": status["terminal_result"] if state in FINAL_STATUSES else None,
                     "attention": attention,
                 }
             )

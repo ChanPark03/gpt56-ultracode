@@ -47,10 +47,23 @@ class RecordingContext:
         self.skills[name] = Path(path)
 
 
+def test_workflow_tool_exposes_nonblocking_watch_command() -> None:
+    plugin = _load_plugin()
+
+    assert "watch" in plugin.WORKFLOW_SCHEMA["parameters"]["properties"]["action"]["enum"]
+    assert json.loads(
+        plugin.workflow_handler(
+            {"action": "watch", "workflow_id": "t_flow", "board": "default"}
+        )
+    ) == {
+        "argv": ["hermes", "ultracode", "watch", "t_flow", "--board", "default"]
+    }
+
+
 def test_standalone_distribution_contract() -> None:
     manifest = yaml.safe_load((ROOT / "plugin.yaml").read_text())
     assert manifest["name"] == "gpt56-ultracode-runtime"
-    assert manifest["version"] == "2.2.0"
+    assert manifest["version"] == "2.3.0"
     assert manifest["provides_commands"] == ["ultracode", "gpt56-dynamyicworkflow"]
     assert (ROOT / "README.md").is_file()
     assert (ROOT / "LICENSE").is_file()

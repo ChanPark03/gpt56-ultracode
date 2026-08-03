@@ -21,6 +21,8 @@ Main generates a new workflow IR from the current request and evidence; the plug
 
 Main is the only top-level orchestrator. Leaves never spawn. Project policy comes from the assigned context and applicable leaf skills, not this global skill.
 
+Superpowers plans are specification and acceptance input, not an execution schedule. Ultracode owns DAG compilation, dependency ordering, fan-out, and scheduling. Plan task numbering or written order never creates a `needs` edge.
+
 ## Start order
 
 Scale the plan to the request; a small request needs only a micro-plan.
@@ -33,6 +35,8 @@ Scale the plan to the request; a small request needs only a micro-plan.
 6. **SYNTHESIZE** — return one conclusion with evidence, residual risk, and genuine blockers.
 
 Apply the matching Superpowers skill, Karpathy Guidelines, and Ponytail full. Implementation uses test-driven-development; completion uses verification-before-completion.
+
+A direct user status, task-list, or “why?” question has priority over workflow execution. Perform at most one read-only status/list lookup, then give the user a visible answer before any preview, start, reconcile, or control action. Do not defer that reply behind background work.
 
 ## Pick the first sufficient execution surface
 
@@ -48,12 +52,15 @@ Apply the matching Superpowers skill, Karpathy Guidelines, and Ponytail full. Im
 
 This matches `/effort ultracode`: Main decides per request whether to work directly, use ephemeral subagents, or generate a durable workflow. Kanban is optional. Never turn a small request into a board merely because the runtime exists.
 
+Under an explicit Ultracode invocation, do not use subagent-driven-development's blanket sequential implementer executor. Compile the requested work into Ultracode's dependency graph instead.
+
 ## Dynamic topology
 
 Main computes a fresh graph from actual dependencies. Do not hardcode an agent count, fixed role roster, or fixed `max_active`:
 
 1. Inspect enough current state to identify concrete work units, output dependencies, mutation ownership, and verification barriers.
 2. Partition only conflict-free units into the same ready wave. Shared files, migrations, mutable services, and producer outputs create dependencies; labels such as "researcher" do not.
+   Compile real `needs` edges from each plan task's `Files`, `Consumes`, and `Produces`: a consumer depends on its producers, and overlapping mutation ownership is ordered. Numbering and prose order alone do not create dependencies.
 3. Compute `max_active = min(configured runtime ceiling, widest conflict-free ready wave)`. The official-compatible ceiling is 16; it is a ceiling, never a target.
 4. Compute `max_physical_nodes` from the worst-case generated expansion: static tasks, map items, pipeline stages, retries, and bounded loop iterations. Do not copy a stock number.
 5. Use the official size guideline as advice, not allocation: `small` aims below 5 agents, default `medium` below 15, `large` below 50, and `unrestricted` has no guideline. Never create filler agents to reach a range.
@@ -83,7 +90,7 @@ Do not add standing roles or profiles for labels such as researcher or tester. G
 
 Before `preview`, inspect the current state and make the request self-contained. Generate the JSON IR from that state; do not start from a fixed example budget or node count. Set `size_guideline` (`medium` when omitted), calculate `budget.max_active` from the widest conflict-free wave, and calculate `budget.max_physical_nodes` from bounded expansion. Every graph has explicit finite budgets; every agent template has a runtime cap. Optional `inputs` declare typed saved-workflow arguments. Agent templates may set exact `tools`, `max_context_chars`, and `max_tokens`; the runtime adds only task inspection/attachment reads plus its completion/block/heartbeat controls. Status separates provider/Codex-observed tokens from a conservative runtime-packet estimate when Codex emits no usage notification. The packet estimate is checked before dispatch, and observed usage stops subsequent work once the budget is exhausted; one already in-flight model call may finish.
 
-Every multi-agent graph ends in one fan-in `synthesize` task that depends on all required terminal producers. Intermediate worker output remains in the durable workflow and does not become user-facing Main context. Bounded implementation and verification leaves use `goal_mode: false`; reserve goal mode for genuinely open-ended discovery.
+Every multi-agent graph ends in one fan-in `synthesize` task that depends on all required terminal producers. Intermediate worker output remains in the durable workflow and does not become user-facing Main context. Write, review, and synthesize nodes must set `goal_mode: false`; only read nodes may use goal mode for genuinely open-ended discovery. Review nodes declare narrow finding/verdict evidence outputs, never broad implementation payloads or copied intermediate outputs.
 
 Before parallel write nodes, preflight workspace and Git capabilities. Give concurrent writers distinct worktrees or non-overlapping owned paths. If a linked worktree's external gitdir is not writable, have the leaf produce a patch/artifact and route application through one trusted integrator instead of letting several workers fail on the same lock.
 
@@ -121,6 +128,8 @@ If a live plugin call fails with a registration, handler-signature, injected-con
 - only after the probe passes may the executor materialize nodes.
 
 Raw Kanban lacks the executor's per-node retry fence, current-run binding, output schema, reconciliation, and cancellation semantics. Silently falling back therefore stops being Ultracode even when profiles and card prose look identical.
+
+Main inspects managed workflows with `ultracode_workflow` `status`/`events`; leaves use their injected packet context. `ultracode_node` is only for `complete`/`block`.
 
 Controller actions:
 

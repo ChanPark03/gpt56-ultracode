@@ -480,6 +480,22 @@ def test_goal_mode_materializes_with_turn_budget(board):
         conn.close()
 
 
+@pytest.mark.parametrize(
+    ("mode", "profile"),
+    [
+        ("write", "codexterra"),
+        ("review", "codexsolreviewer"),
+        ("synthesize", "codexterra"),
+    ],
+)
+def test_validate_rejects_goal_mode_for_non_read_nodes(mode, profile):
+    node = task("bounded", mode=mode, profile=profile)
+    node["goal_mode"] = True
+
+    with pytest.raises(ValueError, match="goal_mode.*read mode"):
+        validate(valid_spec([node]))
+
+
 def test_preview_save_and_start_require_exact_plan_approval(board):
     runtime = runtime_module()
     spec = valid_spec()
@@ -822,7 +838,7 @@ def physical_rows(board, workflow_id):
         conn.close()
 
 
-def finish(board, row, outputs, verdict="pass", artifacts=()):
+def finish(board, row, outputs, verdict="pass", artifacts=(), summary="fixture completion"):
     from hermes_cli import kanban_db as kb
 
     runtime = runtime_module()
@@ -851,7 +867,7 @@ def finish(board, row, outputs, verdict="pass", artifacts=()):
     }
     conn = kb.connect(board=board)
     try:
-        kb.complete_task(conn, row["id"], summary="fixture completion", metadata=metadata)
+        kb.complete_task(conn, row["id"], summary=summary, metadata=metadata)
     finally:
         conn.close()
 
@@ -2777,11 +2793,19 @@ def test_workflow_watcher_returns_one_terminal_notification(board):
         finish(
             board,
             row,
-            {"value": "ok", "verdict": "pass", "candidate_revision": "r1"},
+            {"value": "full output must stay durable", "verdict": "pass", "candidate_revision": "r1"},
+            summary="\n   Compact handoff for Main   \nignored detail",
         )
-        runtime.reconcile(workflow_id, board=board)
+        status = runtime.reconcile(workflow_id, board=board)
         notification = watcher.result(timeout=5)
 
+    expected_result = {
+        "logical_node": "inspect",
+        "task_id": row["id"],
+        "verdict": "pass",
+        "summary": "Compact handoff for Main",
+        "output_digest": status["results"]["inspect"]["output_digest"],
+    }
     assert notification["workflow_id"] == workflow_id
     assert notification["watch_status"] == "terminal"
     assert notification["status"] == "DONE"
@@ -2791,6 +2815,13 @@ def test_workflow_watcher_returns_one_terminal_notification(board):
         "status": "DONE",
         "reason": "all required logical nodes completed",
     }
+    assert status["terminal_result"] == expected_result
+    assert notification["result"] == expected_result
+    assert set(notification["result"]) == {
+        "logical_node", "task_id", "verdict", "summary", "output_digest",
+    }
+    assert "outputs" not in notification["result"]
+    assert "artifacts" not in notification["result"]
 
 
 def test_workflow_watcher_deadline_returns_attention(board):
@@ -3090,7 +3121,7 @@ def test_plugin_manifest_is_minimal_and_valid():
 
     manifest = yaml.safe_load((PLUGIN / "plugin.yaml").read_text())
     assert manifest["name"] == "gpt56-ultracode-runtime"
-    assert manifest["version"] == "2.2.0"
+    assert manifest["version"] == "2.3.0"
     assert manifest["kind"] == "standalone"
     assert set(manifest["provides_tools"]) == {"ultracode_workflow", "ultracode_node"}
 
@@ -3109,7 +3140,7 @@ def test_dashboard_backend_and_desktop_run_view_are_wired(board):
     spec.loader.exec_module(module)
     paths = {route.path for route in module.router.routes}
     assert {"/health", "/workflows", "/workflows/{workflow_id}", "/workflows/{workflow_id}/events"} <= paths
-    assert manifest["version"] == "2.2.0"
+    assert manifest["version"] == "2.3.0"
     workflow_id = create(valid_spec(), board)["workflow_id"]
     status = runtime_module().status_workflow(workflow_id, board=board)
     result = subprocess.run(
