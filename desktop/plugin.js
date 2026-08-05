@@ -160,7 +160,7 @@ export { Control, Detail }
 export default {
   id: ID,
   name: 'GPT-5.6 Ultracode Runs',
-  defaultEnabled: false,
+  defaultEnabled: true,
   register(ctx) {
     rest = (path, options) => ctx.rest(path, options)
     ctx.register({

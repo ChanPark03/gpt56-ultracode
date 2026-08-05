@@ -70,6 +70,59 @@ def _payload(raw: str | None) -> dict[str, Any]:
     return value
 
 
+def _codex_rollout_usage() -> tuple[dict[str, int], str] | None:
+    home = os.environ.get("CODEX_HOME")
+    if not home:
+        return None
+    sessions = Path(home).expanduser() / "sessions"
+    try:
+        rollouts = max(sessions.glob("**/*.jsonl"), key=lambda path: path.stat().st_mtime_ns)
+    except (ValueError, OSError):
+        return None
+    latest = None
+    try:
+        with rollouts.open(errors="ignore") as stream:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                payload = event.get("payload") if isinstance(event, dict) else None
+                if not isinstance(payload, dict) or payload.get("type") != "token_count":
+                    continue
+                info = payload.get("info")
+                usage = info.get("total_token_usage") if isinstance(info, dict) else None
+                if isinstance(usage, dict):
+                    latest = usage
+    except OSError:
+        return None
+    if latest is None:
+        return None
+    fields = {
+        "input_tokens": latest.get("input_tokens", 0),
+        "output_tokens": latest.get("output_tokens", 0),
+        "cache_read_tokens": latest.get("cached_input_tokens", 0),
+        "cache_write_tokens": latest.get("cache_write_input_tokens", 0),
+    }
+    if any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in fields.values()):
+        return None
+    return fields, f"codex-rollout:{rollouts.stem}"
+
+
+def _record_codex_usage(task_id: str, board: str | None) -> None:
+    observed = _codex_rollout_usage()
+    if observed is None:
+        return
+    usage, request_id = observed
+    runtime.record_api_usage(
+        task_id=task_id,
+        usage=usage,
+        api_request_id=request_id,
+        source="codex_rollout",
+        board=board,
+    )
+
+
 def show() -> dict[str, Any]:
     task, run_id, _ = _authorized_task()
     packet = json.loads(task.body or "")
@@ -85,6 +138,10 @@ def show() -> dict[str, Any]:
 
 def complete(raw: str | None) -> dict[str, Any]:
     task, run_id, board = _authorized_task()
+    _record_codex_usage(task.id, board)
+    exhausted = runtime.enforce_token_budget(task_id=task.id, board=board)
+    if exhausted is not None:
+        return exhausted
     return runtime.complete_current_node(
         _payload(raw),
         task_id=task.id,
@@ -95,6 +152,7 @@ def complete(raw: str | None) -> dict[str, Any]:
 
 def block(raw: str | None) -> dict[str, Any]:
     task, run_id, board = _authorized_task()
+    _record_codex_usage(task.id, board)
     return runtime.block_current_node(
         _payload(raw),
         task_id=task.id,

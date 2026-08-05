@@ -80,20 +80,20 @@ if [ -n "${HERMES_KANBAN_TASK:-}" ]; then
       exit 64
       ;;
   esac
-  runs="$template_home/runs"
+  runs=${HERMES_GPT56_RUN_ROOT:-"$HOME/.hermes/runtime/gpt56-ultracode/runs"}
+  umask 077
   if [ -L "$runs" ]; then
     echo "gpt56-codex: runs directory must not be a symlink" >&2
     exit 66
   fi
   if [ ! -d "$runs" ]; then
-    mkdir -m 700 "$runs" 2>/dev/null || [ -d "$runs" ]
+    mkdir -p -m 700 "$runs" 2>/dev/null || [ -d "$runs" ]
   fi
   if [ -L "$runs" ] || [ ! -d "$runs" ]; then
     echo "gpt56-codex: invalid runs directory" >&2
     exit 66
   fi
   run_home="$runs/${HERMES_KANBAN_TASK}-${run_id}"
-  umask 077
   if ! mkdir -m 700 "$run_home"; then
     echo "gpt56-codex: run home already exists: $run_home" >&2
     exit 73

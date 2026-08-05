@@ -7,9 +7,11 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -160,7 +162,8 @@ def test_profile_wrapper_isolates_kanban_workers_without_changing_solo_codex(tmp
     template_auth.write_bytes(b'{"test":"template-credential"}')
     template_auth_before = template_auth.read_bytes()
     workers = []
-    run_homes = [template / "runs" / "t_probe_a-19", template / "runs" / "t_probe_b-20"]
+    run_root = tmp_path / "private-runs"
+    run_homes = [run_root / "t_probe_a-19", run_root / "t_probe_b-20"]
     try:
         for task_id, run_id in (("t_probe_a", "19"), ("t_probe_b", "20")):
             workers.append(
@@ -171,6 +174,7 @@ def test_profile_wrapper_isolates_kanban_workers_without_changing_solo_codex(tmp
                         "HERMES_KANBAN_TASK": task_id,
                         "HERMES_KANBAN_RUN_ID": run_id,
                         "HERMES_GPT56_CODEX_HOME": str(template),
+                        "HERMES_GPT56_RUN_ROOT": str(run_root),
                     },
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
@@ -212,17 +216,63 @@ def test_profile_wrapper_isolates_kanban_workers_without_changing_solo_codex(tmp
         assert installed_auth.resolve() == Path.home() / ".codex/auth.json"
 
 
-def test_worker_cli_shows_packet_and_completes_through_fenced_runtime(board):
+def test_plugin_configures_one_shared_external_run_root(monkeypatch):
+    plugin = plugin_module()
+    monkeypatch.delenv("HERMES_GPT56_RUN_ROOT", raising=False)
+    plugin._configure_worker_runtime()
+    assert os.environ["HERMES_GPT56_RUN_ROOT"] == str(
+        Path.home() / ".hermes/runtime/gpt56-ultracode/runs"
+    )
+
+
+def test_plugin_moves_managed_codex_wrapper_to_path_front(monkeypatch):
+    plugin = plugin_module()
+    assert plugin.__file__
+    wrapper_dir = str(
+        Path(plugin.__file__).resolve().parent
+        / "runtime-assets/bin/gpt56-codex"
+    )
+    monkeypatch.setenv("PATH", f"/usr/bin{os.pathsep}{wrapper_dir}")
+    plugin._configure_worker_runtime()
+    assert os.environ["PATH"].split(os.pathsep)[0] == wrapper_dir
+
+
+def test_worker_cli_shows_packet_and_completes_through_fenced_runtime(board, tmp_path):
     workflow_id = create(valid_spec(), board)["workflow_id"]
     row = physical_rows(board, workflow_id)[0]
     claimed = claim(board, row)
     script = PLUGIN / "worker_cli.py"
+    codex_home = tmp_path / "worker-codex-home"
+    rollout = codex_home / "sessions/2026/08/04/rollout-test.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_text(
+        json.dumps(
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "input_tokens": 900,
+                            "cached_input_tokens": 600,
+                            "cache_write_input_tokens": 0,
+                            "output_tokens": 100,
+                            "reasoning_output_tokens": 10,
+                            "total_tokens": 1000,
+                        }
+                    },
+                },
+            }
+        )
+        + "\n"
+    )
     env = {
         **os.environ,
         "HERMES_KANBAN_TASK": row["id"],
         "HERMES_KANBAN_RUN_ID": str(claimed.current_run_id),
         "HERMES_KANBAN_CLAIM_LOCK": claimed.claim_lock,
         "HERMES_KANBAN_BOARD": board,
+        "CODEX_HOME": str(codex_home),
     }
 
     spoofed = subprocess.run(
@@ -264,6 +314,8 @@ def test_worker_cli_shows_packet_and_completes_through_fenced_runtime(board):
     result = json.loads(completed.stdout)["result"]
     assert result["status"] == "DONE"
     assert result["results"]["inspect"]["outputs"]["value"] == "bridge"
+    assert result["usage"]["observed_tokens"] == 1000
+    assert result["usage"]["estimated_tokens"] == 0
 
 
 def test_tool_handlers_accept_injected_runtime_context(monkeypatch):
@@ -315,6 +367,134 @@ def test_validate_rejects_unknown_top_level_field():
     spec["surprise"] = True
     with pytest.raises(ValueError, match="unknown.*surprise"):
         validate(spec)
+
+
+def test_explicit_return_must_name_a_declared_output_on_a_terminal_node():
+    first = task("first")
+    final = task("final", needs=["first"], mode="synthesize", profile="codexterra")
+    final["outputs"] = ["result", "verdict", "candidate_revision"]
+    final["prompt"] = "Return ${nodes.first.outputs.value}"
+    spec = valid_spec([first, final])
+    spec["return"] = {"node": "final", "field": "result"}
+    assert validate(spec)["return"] == {"node": "final", "field": "result"}
+
+    spec["return"]["field"] = "missing"
+    with pytest.raises(ValueError, match="return output is not declared"):
+        validate(spec)
+
+
+def test_explicit_return_node_cannot_be_conditionally_skipped():
+    first = task("first")
+    final = task("final", needs=["first"])
+    final["when"] = {"node": "first", "field": "value", "exists": True}
+    spec = valid_spec([first, final])
+    spec["return"] = {"node": "final", "field": "value"}
+    with pytest.raises(ValueError, match="return node must not be conditional"):
+        validate(spec)
+
+
+def test_synthesis_requires_explicit_dataflow_from_each_direct_parent():
+    left = task("left")
+    right = task("right")
+    final = task(
+        "final",
+        needs=["left", "right"],
+        mode="synthesize",
+        profile="codexterra",
+    )
+    final["outputs"] = ["result", "verdict", "candidate_revision"]
+    final["prompt"] = "Synthesize ${nodes.left.outputs.value}"
+    spec = valid_spec([left, right, final])
+    spec["return"] = {"node": "final", "field": "result"}
+
+    with pytest.raises(
+        ValueError,
+        match="synthesis must reference unconditional direct parent outputs: right",
+    ):
+        validate(spec)
+
+    final["prompt"] += " and ${nodes.right.outputs.value}"
+    assert validate(spec)["return"]["node"] == "final"
+
+    right["needs"] = ["left"]
+    right["when"] = {"node": "left", "field": "value", "exists": True}
+    final["prompt"] = "Synthesize ${nodes.left.outputs.value}"
+    assert validate(spec)["return"]["node"] == "final"
+
+
+def test_map_synthesis_consumes_the_item_and_every_other_direct_parent():
+    source = task("source")
+    source["outputs"] = ["items"]
+    context = task("context")
+    mapped = {
+        "id": "fanout",
+        "kind": "map",
+        "needs": ["source", "context"],
+        "items": {"node": "source", "field": "items"},
+        "max_items": 2,
+        "failure_policy": "fail_fast",
+        "task": {
+            **agent_template(profile="codexterra", mode="synthesize", outputs=["result"]),
+            "prompt": "Synthesize nothing",
+        },
+    }
+    spec = valid_spec([source, context, mapped])
+
+    with pytest.raises(ValueError, match=r"stage 0 must reference \$\{item\}"):
+        validate(spec)
+    mapped["task"]["prompt"] = (
+        "Synthesize ${nodes.source.outputs.items} with ${nodes.context.outputs.value}"
+    )
+    with pytest.raises(ValueError, match=r"stage 0 must reference \$\{item\}"):
+        validate(spec)
+    mapped["task"]["prompt"] = "Synthesize ${item}"
+    with pytest.raises(ValueError, match="direct parent outputs: context"):
+        validate(spec)
+    mapped["task"]["prompt"] += " with ${nodes.context.outputs.value}"
+    assert validate(spec)["nodes"][-1]["id"] == "fanout"
+
+
+def test_pipeline_synthesis_consumes_the_previous_stage_output():
+    source = task("source")
+    source["outputs"] = ["items"]
+    first = {
+        **agent_template(profile="codexterra", mode="synthesize", outputs=["result"]),
+        "prompt": "Synthesize ${item}",
+    }
+    second = {
+        **agent_template(profile="codexterra", mode="synthesize", outputs=["result"]),
+        "prompt": "Ignore prior stage",
+    }
+    pipeline = {
+        "id": "pipeline",
+        "kind": "pipeline",
+        "needs": ["source"],
+        "items": {"node": "source", "field": "items"},
+        "max_items": 2,
+        "failure_policy": "fail_fast",
+        "stages": [first, second],
+    }
+
+    with pytest.raises(ValueError, match=r"stage 1 must reference \$\{previous\}"):
+        validate(valid_spec([source, pipeline]))
+    second["prompt"] = "Synthesize ${previous}"
+    assert validate(valid_spec([source, pipeline]))["nodes"][-1]["id"] == "pipeline"
+
+
+def test_loop_synthesis_requires_each_previous_physical_parent():
+    loop = loop_node()
+    for part in ("check", "fix"):
+        loop[part]["profile"] = "codexterra"
+        loop[part]["mode"] = "synthesize"
+        loop[part]["prompt"] = f"{part} previous=${{previous}}"
+
+    loop["fix"]["prompt"] = "Ignore review"
+    with pytest.raises(ValueError, match=r"fix must reference \$\{previous\}"):
+        validate(valid_spec([loop]))
+    loop["fix"]["prompt"] = "fix previous=${previous}"
+    loop["check"]["prompt"] = "Ignore repair"
+    with pytest.raises(ValueError, match=r"check must reference \$\{previous\}"):
+        validate(valid_spec([loop]))
 
 
 def test_validate_rejects_cycle():
@@ -807,6 +987,7 @@ def board(tmp_path, monkeypatch):
         "HERMES_KANBAN_RUN_ID",
         "HERMES_KANBAN_CLAIM_LOCK",
         "HERMES_GPT56_CODEX_HOME",
+        "HERMES_GPT56_RUN_ROOT",
         "GPT56_ULTRACODE_ATTEMPT",
     )
     for key in claim_keys:
@@ -985,7 +1166,9 @@ def test_pipeline_waits_then_materializes_once(board):
 def test_fan_in_has_every_physical_parent(board):
     from hermes_cli import kanban_db as kb
 
-    spec = valid_spec([task("a"), task("b"), task("reduce", needs=["a", "b"], profile="codexterra", mode="synthesize")])
+    reduce = task("reduce", needs=["a", "b"], profile="codexterra", mode="synthesize")
+    reduce["prompt"] = "Reduce ${nodes.a.outputs.value} and ${nodes.b.outputs.value}"
+    spec = valid_spec([task("a"), task("b"), reduce])
     workflow_id = create(spec, board)["workflow_id"]
     roots = physical_rows(board, workflow_id)
     for index, row in enumerate(roots):
@@ -1220,16 +1403,17 @@ def test_condition_reads_adopted_structured_completion_output(board):
     consumer["when"] = {"node": "producer", "field": "value", "equals": "adopted"}
     workflow_id = create(valid_spec([producer, consumer]), board)["workflow_id"]
     row = physical_rows(board, workflow_id)[0]
+    secret = "Bearer " + "y" * 20
     conn = kb.connect(board=board)
     try:
         claimed = kb.claim_task(conn, row["id"])
         assert kb.complete_task(
             conn,
             row["id"],
-            summary="raw completion",
+            summary=secret,
             metadata={
                 "ultracode_submission": {
-                    "verdict": "pass",
+                    "verdict": secret,
                     "outputs": {"value": "adopted"},
                     "artifacts": [],
                 }
@@ -1244,6 +1428,29 @@ def test_condition_reads_adopted_structured_completion_output(board):
     assert any(
         event["kind"] == "uc_completion_adopted"
         for event in runtime_module().workflow_events(workflow_id, board=board)
+    )
+    conn = kb.connect(board=board)
+    try:
+        persisted = conn.execute(
+            "SELECT summary, metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+            (row["id"],),
+        ).fetchone()
+        completed_event = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='completed' ORDER BY id DESC LIMIT 1",
+            (row["id"],),
+        ).fetchone()
+    finally:
+        conn.close()
+    metadata = json.loads(persisted["metadata"])["ultracode"]
+    assert persisted["summary"] == "[REDACTED]"
+    assert json.loads(completed_event["payload"])["summary"] == "[REDACTED]"
+    assert metadata["verdict"] == "[REDACTED]"
+    assert metadata["output_digest"] == runtime_module().digest(
+        {
+            "verdict": "[REDACTED]",
+            "outputs": {"value": "adopted"},
+            "artifact_digests": {},
+        }
     )
 
 
@@ -1332,6 +1539,95 @@ def test_structured_completion_persists_run_handoff_and_reconciles(board):
         conn.close()
 
 
+def test_completion_redacts_summary_and_verdict_before_digest_and_persistence(board):
+    from hermes_cli import kanban_db as kb
+
+    workflow_id = create(valid_spec(), board)["workflow_id"]
+    row = physical_rows(board, workflow_id)[0]
+    claimed = claim(board, row)
+    runtime = runtime_module()
+    secret = "Bearer " + "z" * 20
+    outputs = {"value": "ok", "verdict": "pass", "candidate_revision": "r1"}
+    runtime.complete_current_node(
+        {"verdict": secret, "summary": secret, "outputs": outputs, "artifacts": []},
+        task_id=row["id"],
+        expected_run_id=claimed.current_run_id,
+        board=board,
+    )
+    conn = kb.connect(board=board)
+    try:
+        persisted = conn.execute(
+            "SELECT summary, metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+            (row["id"],),
+        ).fetchone()
+    finally:
+        conn.close()
+    metadata = json.loads(persisted["metadata"])["ultracode"]
+    assert persisted["summary"] == "[REDACTED]"
+    assert metadata["verdict"] == "[REDACTED]"
+    assert metadata["output_digest"] == runtime.digest(
+        {"verdict": "[REDACTED]", "outputs": outputs, "artifact_digests": {}}
+    )
+    assert secret not in persisted["metadata"]
+
+
+def test_completion_summary_is_inside_the_durable_envelope_bound(board):
+    workflow_id = create(valid_spec(), board)["workflow_id"]
+    row = physical_rows(board, workflow_id)[0]
+    claimed = claim(board, row)
+    runtime = runtime_module()
+    with pytest.raises(runtime.WorkflowError, match="completion envelope exceed 65536 bytes"):
+        runtime.complete_current_node(
+            {
+                "verdict": "pass",
+                "summary": "s" * 100_000,
+                "outputs": {"value": "ok", "verdict": "pass", "candidate_revision": "r1"},
+                "artifacts": [],
+            },
+            task_id=row["id"],
+            expected_run_id=claimed.current_run_id,
+            board=board,
+        )
+    assert physical_rows(board, workflow_id)[0]["status"] == "running"
+
+
+def test_block_reason_is_bounded_and_redacted_before_persistence(board):
+    from hermes_cli import kanban_db as kb
+
+    workflow_id = create(valid_spec(), board)["workflow_id"]
+    row = physical_rows(board, workflow_id)[0]
+    claimed = claim(board, row)
+    runtime = runtime_module()
+    with pytest.raises(runtime.WorkflowError, match="block reason exceed 65536 bytes"):
+        runtime.block_current_node(
+            {"reason": "r" * 1_000_000, "kind": "capability"},
+            task_id=row["id"],
+            expected_run_id=claimed.current_run_id,
+            board=board,
+        )
+    assert physical_rows(board, workflow_id)[0]["status"] == "running"
+
+    result = runtime.block_current_node(
+        {"reason": "Bearer " + "x" * 20, "kind": "capability"},
+        task_id=row["id"],
+        expected_run_id=claimed.current_run_id,
+        board=board,
+    )
+    assert result["status"] == "BLOCKED"
+    conn = kb.connect(board=board)
+    try:
+        physical_events = kb.list_events(conn, row["id"])
+        root_events = kb.list_events(conn, workflow_id)
+    finally:
+        conn.close()
+    physical_payload = next(event for event in physical_events if event.kind == "blocked").payload
+    root_payload = next(event for event in root_events if event.kind == "uc_node_blocked").payload
+    assert isinstance(physical_payload, dict)
+    assert isinstance(root_payload, dict)
+    assert physical_payload["reason"] == "[REDACTED]"
+    assert root_payload["reason"] == "[REDACTED]"
+
+
 def test_completion_rejects_missing_or_undeclared_outputs(board):
     workflow_id = create(valid_spec(), board)["workflow_id"]
     row = physical_rows(board, workflow_id)[0]
@@ -1341,6 +1637,86 @@ def test_completion_rejects_missing_or_undeclared_outputs(board):
             {"verdict": "pass", "summary": "bad", "outputs": {"verdict": "pass", "extra": 1}},
             task_id=row["id"],
             board=board,
+        )
+    assert physical_rows(board, workflow_id)[0]["status"] == "ready"
+
+
+def test_completion_rejects_oversized_or_deep_outputs(board):
+    workflow_id = create(valid_spec(), board)["workflow_id"]
+    row = physical_rows(board, workflow_id)[0]
+    runtime = runtime_module()
+    packet = json.loads(row["body"])
+
+    with pytest.raises(runtime.WorkflowError, match="nesting exceeds"):
+        deep = "leaf"
+        for _ in range(25):
+            deep = [deep]
+        runtime._completion_metadata(
+            packet,
+            task_id=row["id"],
+            verdict="pass",
+            outputs={"value": deep, "verdict": "pass", "candidate_revision": "r1"},
+            artifacts=[],
+        )
+
+    with pytest.raises(runtime.WorkflowError, match="exceed 65536 bytes"):
+        runtime._completion_metadata(
+            packet,
+            task_id=row["id"],
+            verdict="pass",
+            outputs={"value": "x" * 70_000, "verdict": "pass", "candidate_revision": "r1"},
+            artifacts=[],
+        )
+
+    with pytest.raises(runtime.WorkflowError, match="completion envelope exceed 65536 bytes"):
+        runtime._completion_metadata(
+            packet,
+            task_id=row["id"],
+            verdict="x" * 1_000_000,
+            outputs={"value": "ok", "verdict": "pass", "candidate_revision": "r1"},
+            artifacts=[],
+        )
+    with pytest.raises(runtime.WorkflowError, match="completion envelope exceed 65536 bytes"):
+        runtime._completion_metadata(
+            packet,
+            task_id=row["id"],
+            verdict="v" * 30_000,
+            outputs={"value": "x" * 40_000, "verdict": "pass", "candidate_revision": "r1"},
+            artifacts=[],
+        )
+
+    expanding_outputs = {
+        "value": {f"password_{index}": "" for index in range(2_297)},
+        "verdict": "pass",
+        "candidate_revision": "r1",
+    }
+    assert len(runtime._exact_json(expanding_outputs).encode()) <= runtime.MAX_COMPLETION_OUTPUT_BYTES
+    assert len(runtime._exact_json(runtime._redact(expanding_outputs)).encode()) > runtime.MAX_COMPLETION_OUTPUT_BYTES
+    with pytest.raises(runtime.WorkflowError, match="exceed 65536 bytes"):
+        runtime._completion_metadata(
+            packet,
+            task_id=row["id"],
+            verdict="pass",
+            outputs=expanding_outputs,
+            artifacts=[],
+        )
+
+    accepted = runtime._completion_metadata(
+        packet,
+        task_id=row["id"],
+        verdict="pass",
+        outputs={"value": [None] * 9_996, "verdict": "pass", "candidate_revision": "r1"},
+        artifacts=[],
+    )
+    assert len(accepted["ultracode"]["outputs"]["value"]) == 9_996
+    assert len(runtime._exact_json(accepted).encode()) <= runtime.MAX_COMPLETION_OUTPUT_BYTES
+    with pytest.raises(runtime.WorkflowError, match="more than 10000 values"):
+        runtime._completion_metadata(
+            packet,
+            task_id=row["id"],
+            verdict="pass",
+            outputs={"value": [None] * 9_997, "verdict": "pass", "candidate_revision": "r1"},
+            artifacts=[],
         )
     assert physical_rows(board, workflow_id)[0]["status"] == "ready"
 
@@ -1520,6 +1896,37 @@ def test_loop_materializes_check_fix_check_and_passes(board, tmp_path):
     assert result["nodes"]["quality"] == "done"
 
 
+def test_synthesis_loop_resolves_each_previous_physical_parent(board, tmp_path):
+    candidate = tmp_path / "candidate.txt"
+    candidate.write_text("r0")
+    loop = loop_node()
+    for part in ("check", "fix"):
+        loop[part]["profile"] = "codexterra"
+        loop[part]["mode"] = "synthesize"
+        loop[part]["prompt"] = f"{part} previous=${{previous}}"
+
+    workflow_id = create(valid_spec([loop]), board)["workflow_id"]
+    check0 = physical_rows(board, workflow_id)[-1]
+    assert json.loads(check0["body"])["prompt"] == "check previous=null"
+    check_outputs = _loop_outputs(candidate, "r0", verdict="fail")
+    finish(board, check0, check_outputs, verdict="fail", artifacts=[candidate])
+    runtime_module().reconcile(workflow_id, board=board)
+
+    fix0 = physical_rows(board, workflow_id)[-1]
+    assert json.loads(fix0["body"])["prompt"] == "fix previous=" + json.dumps(
+        check_outputs, sort_keys=True, separators=(",", ":")
+    )
+    candidate.write_text("r1")
+    fix_outputs = _loop_outputs(candidate, "r1")
+    finish(board, fix0, fix_outputs, artifacts=[candidate])
+    runtime_module().reconcile(workflow_id, board=board)
+
+    check1 = physical_rows(board, workflow_id)[-1]
+    assert json.loads(check1["body"])["prompt"] == "check previous=" + json.dumps(
+        fix_outputs, sort_keys=True, separators=(",", ":")
+    )
+
+
 def test_loop_stops_on_verified_no_progress(board, tmp_path):
     candidate = tmp_path / "candidate.txt"
     candidate.write_text("unchanged")
@@ -1617,9 +2024,37 @@ def dynamic_source_and_map(*, max_items=3, failure_policy="fail_fast"):
     return source, mapped
 
 
+def rewrite_dynamic_event_as_v23(board, workflow_id, node_id):
+    from hermes_cli import kanban_db as kb
+
+    runtime = runtime_module()
+    conn = kb.connect(board=board)
+    try:
+        event = conn.execute(
+            "SELECT id, payload FROM task_events WHERE task_id=? AND kind='uc_dynamic_done' "
+            "ORDER BY id DESC LIMIT 1",
+            (workflow_id,),
+        ).fetchone()
+        payload = json.loads(event["payload"])
+        assert payload["logical_node"] == node_id
+        payload.pop("verdict", None)
+        payload["outputs"].pop("verdict", None)
+        payload["output_digest"] = runtime.digest(payload["outputs"])
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE task_events SET payload=? WHERE id=?",
+                (json.dumps(payload, sort_keys=True, separators=(",", ":")), event["id"]),
+            )
+        return payload
+    finally:
+        conn.close()
+
+
 def test_map_expands_runtime_list_and_aggregates_outputs(board):
     source, mapped = dynamic_source_and_map()
-    workflow_id = create(valid_spec([source, mapped]), board)["workflow_id"]
+    spec = valid_spec([source, mapped])
+    spec["return"] = {"node": "fanout", "field": "results"}
+    workflow_id = create(spec, board)["workflow_id"]
     source_row = physical_rows(board, workflow_id)[0]
     finish(board, source_row, {"items": ["alpha", "beta"]})
     runtime = runtime_module()
@@ -1638,8 +2073,124 @@ def test_map_expands_runtime_list_and_aggregates_outputs(board):
     result = runtime.reconcile(workflow_id, board=board)
     assert result["status"] == "DONE"
     assert result["results"]["fanout"]["outputs"] == {
-        "results": [{"result": "A"}, {"result": "B"}]
+        "results": [{"result": "A"}, {"result": "B"}],
+        "verdict": "pass",
     }
+    assert result["terminal_result"]["return_value"] == [
+        {"result": "A"}, {"result": "B"}
+    ]
+
+
+@pytest.mark.parametrize("kind", ["map", "pipeline"])
+def test_dynamic_terminal_preserves_a_non_pass_child_verdict(board, kind):
+    source, dynamic = dynamic_source_and_map(max_items=1)
+    if kind == "pipeline":
+        dynamic["kind"] = kind
+        template = dynamic.pop("task")
+        template["outputs"] = ["result", "verdict"]
+        dynamic["stages"] = [template]
+    else:
+        dynamic["task"]["outputs"] = ["result", "verdict"]
+    spec = valid_spec([source, dynamic])
+    spec["return"] = {"node": "fanout", "field": "results"}
+    workflow_id = create(spec, board)["workflow_id"]
+    finish(board, physical_rows(board, workflow_id)[0], {"items": ["alpha"]})
+    runtime = runtime_module()
+    runtime.reconcile(workflow_id, board=board)
+    finish(
+        board,
+        physical_rows(board, workflow_id)[1],
+        {"result": "review failed", "verdict": "changes_required"},
+        verdict="changes_required",
+    )
+
+    result = runtime.reconcile(workflow_id, board=board)
+    assert result["terminal_result"]["verdict"] == "changes_required"
+    assert result["results"]["fanout"]["verdict"] == "changes_required"
+    assert result["results"]["fanout"]["outputs"]["verdict"] == "changes_required"
+
+
+def test_v23_dynamic_event_reconstructs_a_failure_verdict(board):
+    source, mapped = dynamic_source_and_map(failure_policy="continue")
+    spec = valid_spec([source, mapped])
+    spec["return"] = {"node": "fanout", "field": "results"}
+    workflow_id = create(spec, board)["workflow_id"]
+    finish(board, physical_rows(board, workflow_id)[0], {"items": ["bad", "good"]})
+    runtime = runtime_module()
+    runtime.reconcile(workflow_id, board=board)
+    dynamic_rows = physical_rows(board, workflow_id)[1:]
+
+    from hermes_cli import kanban_db as kb
+
+    conn = kb.connect(board=board)
+    try:
+        kb.block_task(conn, dynamic_rows[0]["id"], reason="item failed", kind="capability")
+    finally:
+        conn.close()
+    finish(board, dynamic_rows[1], {"result": "B"})
+    runtime.reconcile(workflow_id, board=board)
+    rewrite_dynamic_event_as_v23(board, workflow_id, "fanout")
+
+    result = runtime.status_workflow(workflow_id, board=board)
+    assert result["results"]["fanout"]["verdict"] == "changes_required"
+    assert result["terminal_result"]["verdict"] == "changes_required"
+
+
+def test_v23_dynamic_event_allows_a_successful_error_named_output(board):
+    source, mapped = dynamic_source_and_map()
+    mapped["task"]["outputs"] = ["error"]
+    spec = valid_spec([source, mapped])
+    spec["return"] = {"node": "fanout", "field": "results"}
+    workflow_id = create(spec, board)["workflow_id"]
+    finish(board, physical_rows(board, workflow_id)[0], {"items": ["good"]})
+    runtime = runtime_module()
+    runtime.reconcile(workflow_id, board=board)
+    finish(board, physical_rows(board, workflow_id)[1], {"error": "none"})
+    runtime.reconcile(workflow_id, board=board)
+    rewrite_dynamic_event_as_v23(board, workflow_id, "fanout")
+
+    result = runtime.status_workflow(workflow_id, board=board)
+    assert result["results"]["fanout"]["verdict"] == "pass"
+    assert result["terminal_result"]["verdict"] == "pass"
+
+
+def test_map_aggregate_stops_before_persisting_oversized_dynamic_output(board):
+    source, mapped = dynamic_source_and_map(max_items=5)
+    spec = valid_spec([source, mapped])
+    spec["budget"]["max_active"] = 5
+    workflow_id = create(spec, board)["workflow_id"]
+    finish(board, physical_rows(board, workflow_id)[0], {"items": list(range(5))})
+    runtime = runtime_module()
+    runtime.reconcile(workflow_id, board=board)
+    rows = physical_rows(board, workflow_id)
+    assert len(rows) == 6
+    for row in rows[1:]:
+        finish(board, row, {"result": "x" * 60_000})
+
+    result = runtime.reconcile(workflow_id, board=board)
+    assert result["status"] == "SAFETY_CAP"
+    assert "dynamic aggregate outputs exceed 262144 bytes" in result["terminal"]["reason"]
+
+
+@pytest.mark.parametrize(
+    ("sizes", "expected_status"),
+    [((4_996, 4_997), "DONE"), ((4_997, 4_997), "SAFETY_CAP")],
+)
+def test_map_aggregate_enforces_the_10000_value_boundary(board, sizes, expected_status):
+    source, mapped = dynamic_source_and_map(max_items=2)
+    mapped["task"]["outputs"] = ["chunk"]
+    workflow_id = create(valid_spec([source, mapped]), board)["workflow_id"]
+    finish(board, physical_rows(board, workflow_id)[0], {"items": [0, 1]})
+    runtime = runtime_module()
+    runtime.reconcile(workflow_id, board=board)
+    rows = physical_rows(board, workflow_id)[1:]
+    finish(board, rows[0], {"chunk": [None] * sizes[0]})
+    finish(board, rows[1], {"chunk": [None] * sizes[1]})
+
+    result = runtime.reconcile(workflow_id, board=board)
+    assert result["status"] == expected_status
+    if expected_status == "SAFETY_CAP":
+        assert "more than 10000 values" in result["terminal"]["reason"]
 
 
 @pytest.mark.parametrize("kind", ["map", "pipeline"])
@@ -1688,6 +2239,147 @@ def test_dynamic_to_dynamic_edge_binds_all_parents_and_aggregate(board, kind):
                 "output_digest": result["results"]["fanout"]["output_digest"],
             }
         ]
+
+
+def test_dynamic_to_loop_edge_binds_all_physical_parents_and_aggregate(board):
+    source, mapped = dynamic_source_and_map(max_items=2)
+    loop = loop_node()
+    loop["needs"] = ["fanout"]
+    loop["check"]["prompt"] = "Check ${nodes.fanout.outputs.results}"
+    workflow_id = create(valid_spec([source, mapped, loop]), board)["workflow_id"]
+    finish(board, physical_rows(board, workflow_id)[0], {"items": ["alpha", "beta"]})
+    runtime = runtime_module()
+    runtime.reconcile(workflow_id, board=board)
+    fanout_rows = physical_rows(board, workflow_id)[1:]
+    finish(board, fanout_rows[0], {"result": "A"})
+    finish(board, fanout_rows[1], {"result": "B"})
+    result = runtime.reconcile(workflow_id, board=board)
+    loop_row = physical_rows(board, workflow_id)[-1]
+    packet = json.loads(loop_row["body"])
+
+    assert packet["ultracode"]["physical_node"] == "quality.check.0"
+    assert packet["parents"] == [row["id"] for row in fanout_rows]
+    assert packet["dynamic_parent_outputs"] == [
+        {
+            "logical_node": "fanout",
+            "output_digest": result["results"]["fanout"]["output_digest"],
+        }
+    ]
+
+
+def test_continue_dynamic_to_loop_fences_archived_failure_identity(board):
+    source, mapped = dynamic_source_and_map(failure_policy="continue")
+    loop = loop_node()
+    loop["needs"] = ["fanout"]
+    loop["check"]["prompt"] = "Check ${nodes.fanout.outputs.results}"
+    workflow_id = create(valid_spec([source, mapped, loop]), board)["workflow_id"]
+    source_row = physical_rows(board, workflow_id)[0]
+    finish(board, source_row, {"items": ["bad", "good"]})
+    runtime = runtime_module()
+    runtime.reconcile(workflow_id, board=board)
+    dynamic_rows = physical_rows(board, workflow_id)[1:]
+
+    from hermes_cli import kanban_db as kb
+
+    conn = kb.connect(board=board)
+    try:
+        kb.block_task(conn, dynamic_rows[0]["id"], reason="item failed", kind="capability")
+    finally:
+        conn.close()
+    finish(board, dynamic_rows[1], {"result": "B"})
+    result = runtime.reconcile(workflow_id, board=board)
+
+    loop_row = next(
+        row
+        for row in physical_rows(board, workflow_id)
+        if json.loads(row["body"])["ultracode"]["logical_node"] == "quality"
+    )
+    packet = json.loads(loop_row["body"])
+    assert packet["parents"] == [dynamic_rows[1]["id"]]
+    assert packet["dynamic_parent_outputs"] == [
+        {
+            "logical_node": "fanout",
+            "output_digest": result["results"]["fanout"]["output_digest"],
+            "failed_task_ids": [dynamic_rows[0]["id"]],
+        }
+    ]
+    finish(
+        board,
+        loop_row,
+        {"verdict": "pass", "candidate_revision": "r1", "candidate_path": "candidate"},
+    )
+    completed = runtime.reconcile(workflow_id, board=board)
+    assert completed["status"] == "DONE", json.dumps(completed, sort_keys=True)
+
+
+def test_v23_dynamic_parent_packet_accepts_its_exact_legacy_binding(board):
+    source, mapped = dynamic_source_and_map(failure_policy="continue")
+    loop = loop_node()
+    loop["needs"] = ["fanout"]
+    loop["check"]["prompt"] = "Check ${nodes.fanout.outputs.results}"
+    workflow_id = create(valid_spec([source, mapped, loop]), board)["workflow_id"]
+    finish(board, physical_rows(board, workflow_id)[0], {"items": ["bad", "good"]})
+    runtime = runtime_module()
+    runtime.reconcile(workflow_id, board=board)
+    dynamic_rows = physical_rows(board, workflow_id)[1:]
+
+    from hermes_cli import kanban_db as kb
+
+    conn = kb.connect(board=board)
+    try:
+        kb.block_task(conn, dynamic_rows[0]["id"], reason="item failed", kind="capability")
+    finally:
+        conn.close()
+    finish(board, dynamic_rows[1], {"result": "B"})
+    runtime.reconcile(workflow_id, board=board)
+    legacy_dynamic = rewrite_dynamic_event_as_v23(board, workflow_id, "fanout")
+    loop_row = next(
+        row
+        for row in physical_rows(board, workflow_id)
+        if json.loads(row["body"])["ultracode"]["logical_node"] == "quality"
+    )
+    packet = json.loads(loop_row["body"])
+    evidence = packet["dynamic_parent_outputs"][0]
+    evidence.pop("failed_task_ids")
+    evidence["output_digest"] = legacy_dynamic["output_digest"]
+    success_row = next(
+        row for row in physical_rows(board, workflow_id) if row["id"] == dynamic_rows[1]["id"]
+    )
+    success = runtime._metadata(success_row)["ultracode"]
+    packet["ultracode"]["input_digest"] = runtime.digest(
+        {
+            "spec_digest": packet["ultracode"]["spec_digest"],
+            "logical_node": packet["ultracode"]["logical_node"],
+            "physical_node": packet["ultracode"]["physical_node"],
+            "iteration": packet["ultracode"]["iteration"],
+            "prompt": packet["prompt"],
+            "parent_outputs": [
+                {
+                    "task_id": success_row["id"],
+                    "output_digest": success["output_digest"],
+                    "candidate_revision": success.get("candidate_revision"),
+                },
+                evidence,
+            ],
+        }
+    )
+    conn = kb.connect(board=board)
+    try:
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET body=? WHERE id=?",
+                (json.dumps(packet, sort_keys=True, separators=(",", ":")), loop_row["id"]),
+            )
+    finally:
+        conn.close()
+    loop_row = next(row for row in physical_rows(board, workflow_id) if row["id"] == loop_row["id"])
+    finish(
+        board,
+        loop_row,
+        {"verdict": "pass", "candidate_revision": "r1", "candidate_path": "candidate"},
+    )
+    completed = runtime.reconcile(workflow_id, board=board)
+    assert completed["status"] == "DONE", json.dumps(completed, sort_keys=True)
 
 
 def test_map_treats_output_derived_node_reference_as_opaque(board):
@@ -1755,7 +2447,81 @@ def test_map_continue_policy_preserves_item_failure_and_completes(board):
     result = runtime.reconcile(workflow_id, board=board)
     assert result["status"] == "DONE"
     assert result["results"]["fanout"]["outputs"] == {
-        "results": [{"error": "item failed"}, {"result": "B"}]
+        "results": [{"error": "item failed"}, {"result": "B"}],
+        "verdict": "changes_required",
+    }
+
+
+def test_continue_failure_archive_and_evidence_commit_atomically(board, monkeypatch):
+    source, mapped = dynamic_source_and_map(failure_policy="continue")
+    workflow_id = create(valid_spec([source, mapped]), board)["workflow_id"]
+    finish(board, physical_rows(board, workflow_id)[0], {"items": ["bad"]})
+    runtime = runtime_module()
+    runtime.reconcile(workflow_id, board=board)
+    child = physical_rows(board, workflow_id)[1]
+
+    from hermes_cli import kanban_db as kb
+
+    conn = kb.connect(board=board)
+    try:
+        kb.block_task(conn, child["id"], reason="item failed", kind="capability")
+    finally:
+        conn.close()
+    real_append_event = kb._append_event
+
+    def interrupted_append(conn, task_id, kind, payload, **kwargs):
+        if kind == "uc_dynamic_item_failed":
+            raise RuntimeError("interrupted failure evidence")
+        return real_append_event(conn, task_id, kind, payload, **kwargs)
+
+    monkeypatch.setattr(kb, "_append_event", interrupted_append)
+    with pytest.raises(RuntimeError, match="interrupted failure evidence"):
+        runtime.reconcile(workflow_id, board=board)
+    conn = kb.connect(board=board)
+    try:
+        child_task = kb.get_task(conn, child["id"])
+        assert child_task is not None
+        assert child_task.status == "blocked"
+        assert not any(
+            event.kind == "uc_dynamic_item_failed"
+            for event in kb.list_events(conn, workflow_id)
+        )
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(kb, "_append_event", real_append_event)
+    completed = runtime.reconcile(workflow_id, board=board)
+    assert completed["status"] == "DONE"
+    conn = kb.connect(board=board)
+    try:
+        child_task = kb.get_task(conn, child["id"])
+        assert child_task is not None
+        assert child_task.status == "archived"
+    finally:
+        conn.close()
+
+
+def test_continue_failure_repairs_an_archived_row_without_evidence(board):
+    source, mapped = dynamic_source_and_map(failure_policy="continue")
+    workflow_id = create(valid_spec([source, mapped]), board)["workflow_id"]
+    finish(board, physical_rows(board, workflow_id)[0], {"items": ["bad"]})
+    runtime = runtime_module()
+    runtime.reconcile(workflow_id, board=board)
+    child = physical_rows(board, workflow_id)[1]
+
+    from hermes_cli import kanban_db as kb
+
+    conn = kb.connect(board=board)
+    try:
+        kb.block_task(conn, child["id"], reason="item failed", kind="capability")
+        assert kb.archive_task(conn, child["id"])
+    finally:
+        conn.close()
+    completed = runtime.reconcile(workflow_id, board=board)
+    assert completed["status"] == "DONE"
+    assert completed["results"]["fanout"]["outputs"] == {
+        "results": [{"error": "item failed"}],
+        "verdict": "changes_required",
     }
 
 
@@ -1800,8 +2566,143 @@ def test_pipeline_streams_each_item_without_global_stage_barrier(board):
     result = runtime.reconcile(workflow_id, board=board)
     assert result["status"] == "DONE"
     assert result["results"]["flow"]["outputs"] == {
-        "results": [{"verdict": "pass"}, {"verdict": "pass"}]
+        "results": [{"verdict": "pass"}, {"verdict": "pass"}],
+        "verdict": "pass",
     }
+
+
+def test_pipeline_aggregate_preserves_an_earlier_stage_non_pass_verdict(board):
+    source = task("source")
+    source["outputs"] = ["items"]
+    pipeline = {
+        "id": "flow",
+        "kind": "pipeline",
+        "needs": ["source"],
+        "items": {"node": "source", "field": "items"},
+        "max_items": 1,
+        "failure_policy": "fail_fast",
+        "stages": [
+            {
+                **agent_template(profile="codexluna", mode="read", outputs=["draft"]),
+                "prompt": "Draft ${item}",
+            },
+            {
+                **agent_template(
+                    profile="codexsolreviewer", mode="review", outputs=["result", "verdict"]
+                ),
+                "prompt": "Review ${previous}",
+            },
+        ],
+    }
+    workflow_id = create(valid_spec([source, pipeline]), board)["workflow_id"]
+    finish(board, physical_rows(board, workflow_id)[0], {"items": ["finding"]})
+    runtime = runtime_module()
+    runtime.reconcile(workflow_id, board=board)
+    stage0 = physical_rows(board, workflow_id)[1]
+    finish(board, stage0, {"draft": "candidate"}, verdict="changes_required")
+    runtime.reconcile(workflow_id, board=board)
+    stage1 = physical_rows(board, workflow_id)[2]
+    finish(board, stage1, {"result": "reviewed", "verdict": "pass"})
+
+    result = runtime.reconcile(workflow_id, board=board)
+    assert result["results"]["flow"]["outputs"]["verdict"] == "changes_required"
+    assert result["terminal_result"]["verdict"] == "changes_required"
+
+
+def test_continue_pipeline_failure_preserves_an_earlier_stage_verdict(board):
+    source = task("source")
+    source["outputs"] = ["items"]
+    pipeline = {
+        "id": "flow",
+        "kind": "pipeline",
+        "needs": ["source"],
+        "items": {"node": "source", "field": "items"},
+        "max_items": 1,
+        "failure_policy": "continue",
+        "stages": [
+            {
+                **agent_template(profile="codexluna", mode="read", outputs=["draft"]),
+                "prompt": "Draft ${item}",
+            },
+            {
+                **agent_template(profile="codexsolreviewer", mode="review", outputs=["verdict"]),
+                "prompt": "Review ${previous}",
+            },
+        ],
+    }
+    workflow_id = create(valid_spec([source, pipeline]), board)["workflow_id"]
+    finish(board, physical_rows(board, workflow_id)[0], {"items": ["finding"]})
+    runtime = runtime_module()
+    runtime.reconcile(workflow_id, board=board)
+    finish(board, physical_rows(board, workflow_id)[1], {"draft": "candidate"}, verdict="blocked")
+    runtime.reconcile(workflow_id, board=board)
+    stage1 = physical_rows(board, workflow_id)[2]
+    claimed = claim(board, stage1)
+    result = runtime.block_current_node(
+        {"reason": "review unavailable", "kind": "capability"},
+        task_id=stage1["id"],
+        expected_run_id=claimed.current_run_id,
+        board=board,
+    )
+    assert result["status"] == "DONE"
+    assert result["results"]["flow"]["outputs"]["verdict"] == "blocked"
+    assert result["terminal_result"]["verdict"] == "blocked"
+
+
+def test_watcher_does_not_terminalize_an_unreconciled_continue_block(board, monkeypatch):
+    source, mapped = dynamic_source_and_map(failure_policy="continue")
+    workflow_id = create(valid_spec([source, mapped]), board)["workflow_id"]
+    finish(board, physical_rows(board, workflow_id)[0], {"items": ["probe"]})
+    runtime = runtime_module()
+    runtime.reconcile(workflow_id, board=board)
+    child = physical_rows(board, workflow_id)[1]
+    claimed = claim(board, child)
+    entered = threading.Event()
+    release = threading.Event()
+    watcher_observed_gap = threading.Event()
+    gap_status = []
+    real_reconcile = runtime.reconcile
+    real_status = runtime.status_workflow
+
+    def delayed_reconcile(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return real_reconcile(*args, **kwargs)
+
+    def observed_status(*args, **kwargs):
+        result = real_status(*args, **kwargs)
+        if entered.is_set() and not release.is_set():
+            gap_status.append(result)
+            watcher_observed_gap.set()
+        return result
+
+    monkeypatch.setattr(runtime, "reconcile", delayed_reconcile)
+    monkeypatch.setattr(runtime, "status_workflow", observed_status)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        watcher = pool.submit(
+            runtime.wait_for_workflow,
+            workflow_id,
+            board=board,
+            interval_seconds=0.01,
+            timeout_seconds=2,
+        )
+        blocker = pool.submit(
+            runtime.block_current_node,
+            {"reason": "continued failure", "kind": "capability"},
+            task_id=child["id"],
+            expected_run_id=claimed.current_run_id,
+            board=board,
+        )
+        assert entered.wait(5)
+        try:
+            assert watcher_observed_gap.wait(5)
+            assert gap_status[-1]["status"] == "RUNNING"
+            assert gap_status[-1]["reconcile_needed"] is True
+            assert not watcher.done()
+        finally:
+            release.set()
+        assert blocker.result(timeout=5)["status"] == "DONE"
+        assert watcher.result(timeout=5)["status"] == "DONE"
 
 
 def test_pipeline_treats_previous_output_node_reference_as_opaque(board):
@@ -2455,8 +3356,7 @@ def test_worker_birth_marker_is_fenced_and_persisted(board, tmp_path, monkeypatc
     finally:
         conn.close()
     spawned = next(event for event in events if event.kind == "spawned")
-    template = tmp_path / "worker-template"
-    runs = template / "runs"
+    runs = tmp_path / "private-runs"
     attempt = runs / f"{row['id']}-{claimed.current_run_id}"
     attempt.mkdir(parents=True)
     runs.chmod(0o700)
@@ -2464,7 +3364,7 @@ def test_worker_birth_marker_is_fenced_and_persisted(board, tmp_path, monkeypatc
     marker = attempt / ".worker-birth"
     marker.write_text(f"{worker_pid}\n")
     marker.chmod(0o400)
-    monkeypatch.setenv("HERMES_GPT56_CODEX_HOME", str(template))
+    monkeypatch.setenv("HERMES_GPT56_RUN_ROOT", str(runs))
 
     class WorkerProcess:
         def environ(self):
@@ -2704,6 +3604,51 @@ def test_reconcile_all_ignores_terminal_event_when_root_is_sticky_blocked(board)
     assert runtime.reconcile_all(board=board) == []
 
 
+def test_reconcile_all_continues_after_one_malformed_workflow(board, monkeypatch):
+    first = create(valid_spec(), board)["workflow_id"]
+    second = create(valid_spec(), board)["workflow_id"]
+    bad, good = sorted((first, second))
+    runtime = runtime_module()
+    calls = []
+    real_reconcile = runtime.reconcile
+
+    def one_bad(workflow_id, *, board=None):
+        calls.append(workflow_id)
+        if workflow_id == bad:
+            raise runtime.WorkflowError("malformed workflow")
+        return real_reconcile(workflow_id, board=board)
+
+    monkeypatch.setattr(runtime, "reconcile", one_bad)
+    results = runtime.reconcile_all(board=board)
+    assert calls == [bad, good]
+    assert any(
+        result.get("workflow_id") == bad and result["status"] == "RECOVERY_ERROR"
+        for result in results
+    )
+
+
+def test_reconcile_all_boards_continues_after_one_broken_board(monkeypatch):
+    runtime = runtime_module()
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    monkeypatch.setattr(
+        runtime._kanban(),
+        "list_boards",
+        lambda: [{"slug": "broken"}, {"slug": "healthy"}],
+    )
+    calls = []
+
+    def one_broken(*, board=None):
+        calls.append(board)
+        if board == "broken":
+            raise runtime.WorkflowError("broken board")
+        return [{"workflow_id": "healthy-flow", "status": "RUNNING"}]
+
+    monkeypatch.setattr(runtime, "reconcile_all", one_broken)
+    results = runtime.reconcile_all_boards()
+    assert calls == ["broken", "healthy"]
+    assert results[-1] == {"workflow_id": "healthy-flow", "status": "RUNNING"}
+
+
 def test_control_root_uses_native_block_transition(board):
     from hermes_cli import kanban_db as kb
 
@@ -2778,11 +3723,21 @@ def test_managed_dependency_block_stays_blocked_during_ready_recompute(board):
     assert runtime_module().status_workflow(workflow_id, board=board)["status"] == "BLOCKED"
 
 
-def test_workflow_watcher_returns_one_terminal_notification(board):
+def test_workflow_watcher_returns_one_terminal_notification(board, monkeypatch):
     workflow_id = create(valid_spec(), board)["workflow_id"]
     row = physical_rows(board, workflow_id)[0]
     runtime = runtime_module()
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    terminal_pending = threading.Event()
+    release_terminal = threading.Event()
+    real_append_terminal = runtime._append_terminal
+
+    def delayed_terminal(*args, **kwargs):
+        terminal_pending.set()
+        assert release_terminal.wait(5)
+        return real_append_terminal(*args, **kwargs)
+
+    monkeypatch.setattr(runtime, "_append_terminal", delayed_terminal)
+    with ThreadPoolExecutor(max_workers=2) as pool:
         watcher = pool.submit(
             runtime.wait_for_workflow,
             workflow_id,
@@ -2796,7 +3751,16 @@ def test_workflow_watcher_returns_one_terminal_notification(board):
             {"value": "full output must stay durable", "verdict": "pass", "candidate_revision": "r1"},
             summary="\n   Compact handoff for Main   \nignored detail",
         )
-        status = runtime.reconcile(workflow_id, board=board)
+        reconciler = pool.submit(runtime.reconcile, workflow_id, board=board)
+        assert terminal_pending.wait(5)
+        try:
+            gap_status = runtime.status_workflow(workflow_id, board=board)
+            assert gap_status["status"] == "RUNNING"
+            assert gap_status["reconcile_needed"] is True
+            assert not watcher.done()
+        finally:
+            release_terminal.set()
+        status = reconciler.result(timeout=5)
         notification = watcher.result(timeout=5)
 
     expected_result = {
@@ -2822,6 +3786,406 @@ def test_workflow_watcher_returns_one_terminal_notification(board):
     }
     assert "outputs" not in notification["result"]
     assert "artifacts" not in notification["result"]
+
+
+def test_registered_pre_llm_hook_recovers_a_custom_board_terminal_gap(tmp_path, monkeypatch):
+    from hermes_cli import kanban_db as kb
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)
+    board = "custom-recovery"
+    kb.create_board("main-pinned")
+    kb.create_board(board)
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "main-pinned")
+    workflow_id = create(valid_spec(), board)["workflow_id"]
+    finish(
+        board,
+        physical_rows(board, workflow_id)[0],
+        {"value": "ok", "verdict": "pass", "candidate_revision": "r1"},
+    )
+    runtime = runtime_module()
+    real_append_terminal = runtime._append_terminal
+
+    def interrupted_terminal(*args, **kwargs):
+        raise RuntimeError("interrupted terminal write")
+
+    monkeypatch.setattr(runtime, "_append_terminal", interrupted_terminal)
+    with pytest.raises(RuntimeError, match="interrupted terminal write"):
+        runtime.reconcile(workflow_id, board=board)
+
+    interrupted = runtime.status_workflow(workflow_id, board=board)
+    assert interrupted["root_status"] == "done"
+    assert interrupted["status"] == "RUNNING"
+    assert interrupted["terminal"] is None
+    assert interrupted["reconcile_needed"] is True
+
+    monkeypatch.setattr(runtime, "_append_terminal", real_append_terminal)
+    plugin = plugin_module()
+    hooks = {}
+    noop = lambda *args, **kwargs: None
+    context = SimpleNamespace(
+        register_tool=noop,
+        register_command=noop,
+        register_cli_command=noop,
+        register_skill=noop,
+        register_hook=lambda name, handler: hooks.setdefault(name, handler),
+    )
+    plugin.register(context)
+    assert hooks["pre_llm_call"](
+        session_id="s_restart",
+        user_message="continue",
+        conversation_history=[{"role": "user", "content": "earlier"}],
+        model="test",
+        platform="cli",
+    ) is None
+    recovered = runtime.status_workflow(workflow_id, board=board)
+    assert recovered["status"] == "DONE"
+    assert recovered["terminal"]["reason"] == "all required logical nodes completed"
+
+
+def test_reconcile_rejects_a_forged_root_completion_summary(board):
+    from hermes_cli import kanban_db as kb
+
+    workflow_id = create(valid_spec(), board)["workflow_id"]
+    conn = kb.connect(board=board)
+    try:
+        assert kb.complete_task(
+            conn,
+            workflow_id,
+            summary="Ultracode workflow completed",
+        )
+    finally:
+        conn.close()
+
+    status = runtime_module().reconcile(workflow_id, board=board)
+    assert status["root_status"] == "done"
+    assert status["status"] == "RUNNING"
+    assert status["terminal"] is None
+
+
+def test_explicit_return_value_is_the_only_final_value_delivered_to_main(board):
+    first = task("first")
+    final = task("final", needs=["first"], mode="synthesize", profile="codexterra")
+    final["prompt"] = "Return ${nodes.first.outputs.value}"
+    final["outputs"] = ["result", "verdict", "candidate_revision"]
+    spec = valid_spec([first, final])
+    spec["return"] = {"node": "final", "field": "result"}
+    workflow_id = create(spec, board)["workflow_id"]
+    rows = physical_rows(board, workflow_id)
+    finish(board, rows[0], {"value": "evidence", "verdict": "pass", "candidate_revision": "r1"})
+    runtime = runtime_module()
+    runtime.reconcile(workflow_id, board=board)
+    final_row = physical_rows(board, workflow_id)[1]
+    finish(
+        board,
+        final_row,
+        {
+            "result": {"decision": "accept", "detail": "x" * 10_000},
+            "verdict": "pass",
+            "candidate_revision": "r1",
+        },
+        summary="final result",
+    )
+    status = runtime.reconcile(workflow_id, board=board)
+    notification = runtime.wait_for_workflow(workflow_id, board=board, timeout_seconds=1)
+
+    assert status["terminal_result"]["return_value"] == {
+        "decision": "accept",
+        "detail": "x" * 10_000,
+    }
+    assert "return_value" not in notification["result"]
+    assert notification["result_ref"] == {
+        "action": "status",
+        "workflow_id": workflow_id,
+        "board": board,
+        "path": "terminal_result.return_value",
+    }
+    assert len(json.dumps(notification).encode()) < 2_000
+
+    default_notification = runtime.wait_for_workflow(
+        workflow_id,
+        timeout_seconds=1,
+    )
+    assert default_notification["result_ref"] == {
+        "action": "status",
+        "workflow_id": workflow_id,
+        "path": "terminal_result.return_value",
+    }
+
+
+def test_start_returns_one_background_handoff_and_guard_rejects_manual_wait(board):
+    runtime = runtime_module()
+    preview = runtime.preview_workflow(valid_spec(), profiles=PROFILES, ceilings=CEILINGS)
+    started = runtime.start_workflow(
+        valid_spec(),
+        approval_token=preview["approval_token"],
+        board=board,
+        profiles=PROFILES,
+        ceilings=CEILINGS,
+    )
+    handoff = started["background_handoff"]
+    assert handoff == {
+        "argv": ["hermes", "ultracode", "watch", started["workflow_id"], "--board", board],
+        "terminal": {"background": True, "notify_on_complete": True},
+        "return_now": True,
+    }
+
+    command = "hermes ultracode watch " + started["workflow_id"]
+    blocked = runtime.pre_tool_call(
+        tool_name="terminal",
+        args={"command": command},
+        session_id="s_main",
+    )
+    assert blocked["action"] == "block"
+    assert "background" in blocked["message"]
+
+    assert runtime.pre_tool_call(
+        tool_name="terminal",
+        args={"command": command, "background": True, "notify_on_complete": True},
+        session_id="s_main",
+    ) is None
+    runtime.post_tool_call(
+        tool_name="terminal",
+        args={"command": command, "background": True, "notify_on_complete": True},
+        result=json.dumps({"session_id": "p_watch"}),
+        session_id="s_main",
+    )
+    blocked = runtime.pre_tool_call(
+        tool_name="process",
+        args={"action": "wait", "session_id": "p_watch"},
+        session_id="s_main",
+    )
+    assert blocked["action"] == "block"
+    assert "notification-owned" in blocked["message"]
+
+
+def test_watch_guard_parses_shell_command_segments():
+    runtime = runtime_module()
+    for command in (
+        "PATH=/tmp hermes ultracode watch t_flow",
+        "/usr/bin/env PATH=/tmp hermes ultracode watch t_flow",
+        "/usr/bin/env -i -u OLD PATH=/tmp hermes ultracode watch t_flow",
+        "command -- hermes ultracode watch t_flow",
+        "hermes -p default ultracode watch t_flow",
+        "hermes 2>/dev/null ultracode watch t_flow",
+        "hermes>/dev/null ultracode watch t_flow",
+        "echo ignored\nhermes ultracode watch t_flow",
+        "(hermes ultracode watch t_flow)",
+        "! hermes ultracode watch t_flow",
+        "{ hermes ultracode watch t_flow; }",
+        "time hermes ultracode watch t_flow",
+        "noglob hermes ultracode watch t_flow",
+        "nocorrect noglob hermes ultracode watch t_flow",
+        "echo `hermes ultracode watch t_flow`",
+        "if true; then hermes ultracode watch t_flow; fi",
+        "case x in x) hermes ultracode watch t_flow;; esac",
+        "hermes ultra\\\ncode watch t_flow",
+        "echo `echo \\`hermes ultracode watch t_flow\\``",
+        "eval 'hermes ultracode watch t_flow'",
+        "subcommand=ultracode; hermes \"$subcommand\" watch t_flow",
+        "hermes \"$(printf ultracode)\" watch t_flow",
+        "hermes ultracode \"$(printf watch)\" t_flow",
+        "shell=hermes; \"$shell\" ultracode watch t_flow",
+        "sh -c 'hermes ultracode watch t_flow'",
+        "sh -ec 'hermes ultracode watch t_flow'",
+        "bash -xec 'hermes ultracode watch t_flow'",
+        "cmd=\"hermes ultracode watch\"; $cmd t_flow",
+        "prefix=\"hermes ultracode\"; $prefix watch t_flow",
+        "hermes $(printf \"ultracode watch\") t_flow",
+        "hermes `printf \"ultracode watch\"` t_flow",
+        "IFS=/; cmd=hermes/ultracode/watch; $cmd t_flow",
+        "IFS=/; cmd=\"hermes ultracode watch\"; unset IFS; $cmd t_flow",
+        "IFS=/; cmd=\"hermes ultracode watch\"; eval 'unset IFS'; $cmd t_flow",
+        "cmd=echo; source /dev/stdin <<< 'cmd=\"hermes ultracode watch\"'; $cmd t_flow",
+        "cmd=echo; builtin . /dev/stdin <<< 'cmd=\"hermes ultracode watch\"'; $cmd t_flow",
+        "cmd=echo; read cmd <<< 'hermes ultracode watch'; $cmd t_flow",
+        "cmd=echo; printf -v cmd 'hermes ultracode watch'; $cmd t_flow",
+        "cmd=echo; declare cmd='hermes ultracode watch'; $cmd t_flow",
+        "echo x#$(hermes ultracode watch t_flow)",
+        "echo $(hermes ultracode watch t_flow)",
+        'echo "$(hermes ultracode watch t_flow)"',
+        'echo "$(echo $(hermes ultracode watch t_flow))"',
+        "cat <<EOF\n$(hermes ultracode watch t_flow)\nEOF",
+        "cat <<$'EOF'\nignored\nEOF\nhermes ultracode watch t_flow",
+        "cat <<$\"EOF\"\nignored\nEOF\nhermes ultracode watch t_flow",
+        "cat <<$'E\\x4fF'\nignored\nEOF\nhermes ultracode watch t_flow",
+        "printf '%s\\n' $((1 << 1))\nhermes ultracode watch t_flow",
+        "((1 << 1)); hermes ultracode watch t_flow",
+        "printf '%s\\n' ${x:-1<<1}\nhermes ultracode watch t_flow",
+        "printf '%s\\n' $[1 << 1]\nhermes ultracode watch t_flow",
+        "printf '%s\\n' $(( $(hermes ultracode watch t_flow) + 1 ))",
+        "x='a[$(hermes ultracode watch t_flow >/dev/null)0]'; printf '%s\\n' \"$((x))\"",
+        "x='a[$(hermes ultracode watch t_flow >/dev/null)0]'; ((x))",
+        "x='a[$(hermes ultracode watch t_flow >/dev/null)0]'; printf '%s\\n' \"$[x]\"",
+        "sh -c 'x=\"a[$(hermes ultracode watch t_flow >/dev/null)0]\"; printf \"%s\\n\" \"$((x))\"'",
+        "printf '%s\\n' \"$((unresolved_shell_state))\"",
+    ):
+        blocked = runtime.pre_tool_call(
+            tool_name="terminal",
+            args={"command": command},
+            session_id="s_main",
+        )
+        assert blocked["action"] == "block"
+
+    for command in (
+        "echo hermes ultracode watch t_flow",
+        'echo "hermes ultracode watch t_flow"',
+        "echo $(printf x) hermes ultracode watch t_flow",
+        "echo '$(hermes ultracode watch t_flow)'",
+        'echo "\\$(hermes ultracode watch t_flow)"',
+        'echo "$(printf x)" hermes ultracode watch t_flow',
+        "echo x # $(hermes ultracode watch t_flow)",
+        "echo { hermes ultracode watch t_flow; }",
+        "hermes chat ultracode watch",
+        "action=status; hermes ultracode \"$action\" t_flow",
+        "sh -e 'hermes ultracode watch t_flow'",
+        "cmd=\"echo hermes ultracode watch\"; $cmd t_flow",
+        "IFS=/; cmd=echo/hermes/ultracode/watch; $cmd t_flow",
+        "IFS=/; cmd=hermes/ultracode/status; $cmd t_flow",
+        "IFS=/; cmd=hermes/ultracode/status; unset IFS; $cmd t_flow",
+        "source /dev/null",
+        "cat <<'EOF'\nhermes ultracode watch t_flow\nEOF",
+        "cat <<'EOF'\n$(hermes ultracode watch t_flow)\nEOF",
+        "cat <<EOF\nhermes ultracode watch t_flow\nEOF",
+        "cat <<$'EOF'\nhermes ultracode watch t_flow\nEOF",
+        "printf '%s\\n' $((1 << 1))",
+        "printf '%s\\n' ${x:-1<<1}",
+        "printf '%s\\n' $(((1 << 1) + (2 << 1)))",
+        "x=2; printf '%s\\n' \"$((x))\"",
+        "a=0; x='a[0]'; printf '%s\\n' \"$((x))\"",
+        "echo '`hermes ultracode watch t_flow`'",
+        "echo \\`hermes ultracode watch t_flow\\`",
+        "hermes ultracode status t_flow && echo watch",
+        "hermes ultracode status t_flow # watch",
+        "hermes ultracode status t_flow > watch",
+    ):
+        assert runtime.pre_tool_call(
+            tool_name="terminal",
+            args={"command": command},
+            session_id="s_main",
+        ) is None
+
+
+def test_pending_control_resolution_is_bound_to_its_scope():
+    runtime = runtime_module()
+    workflow_pending = SimpleNamespace(
+        kind="uc_stop_pending",
+        payload={"logical_node": None},
+    )
+    other_node_stopped = SimpleNamespace(
+        kind="uc_stopped",
+        payload={"logical_node": "other"},
+    )
+    assert runtime._pending_control([workflow_pending, other_node_stopped]) == "STOP_PENDING"
+
+    node_pending = SimpleNamespace(
+        kind="uc_stop_pending",
+        payload={"logical_node": "target"},
+    )
+    assert runtime._pending_control([node_pending, other_node_stopped]) == "STOP_PENDING"
+    target_stopped = SimpleNamespace(
+        kind="uc_stopped",
+        payload={"logical_node": "target"},
+    )
+    assert runtime._pending_control([node_pending, target_stopped]) is None
+
+    cancel_pending = SimpleNamespace(kind="uc_cancel_pending", payload={})
+    assert runtime._pending_control([cancel_pending, other_node_stopped]) == "CANCEL_PENDING"
+
+
+def test_watch_guard_bounds_recursive_arithmetic_variable_state():
+    assignments = "; ".join(f"x{index}=x{index + 1}" for index in range(80))
+    command = f"{assignments}; x80=0; printf '%s\\n' \"$((x0))\""
+    blocked = runtime_module().pre_tool_call(
+        tool_name="terminal",
+        args={"command": command},
+        session_id="s_main",
+    )
+    assert blocked["action"] == "block"
+
+
+def test_reconcile_does_not_materialize_while_another_stop_scope_is_pending(board):
+    from hermes_cli import kanban_db as kb
+
+    spec = valid_spec(
+        [task("a"), task("b", needs=["a"]), task("c", needs=["b"])]
+    )
+    workflow_id = create(spec, board)["workflow_id"]
+    first = physical_rows(board, workflow_id)[0]
+    finish(
+        board,
+        first,
+        {"value": "done", "verdict": "pass", "candidate_revision": "r1"},
+    )
+    runtime = runtime_module()
+    conn = kb.connect(board=board)
+    try:
+        runtime._append_uc_event(
+            conn,
+            workflow_id,
+            "uc_stop_pending",
+            {"logical_node": None, "tasks": []},
+        )
+        runtime._append_uc_event(
+            conn,
+            workflow_id,
+            "uc_stopped",
+            {"logical_node": "c"},
+        )
+    finally:
+        conn.close()
+
+    result = runtime.reconcile(workflow_id, board=board)
+    assert result["status"] == "STOP_PENDING"
+    assert [row["id"] for row in physical_rows(board, workflow_id)] == [first["id"]]
+
+
+def test_watch_ownership_survives_process_close():
+    runtime = runtime_module()
+    command = "hermes ultracode watch t_flow"
+    runtime.post_tool_call(
+        tool_name="terminal",
+        args={"command": command, "background": True, "notify_on_complete": True},
+        result=json.dumps({"session_id": "p_watch"}),
+        session_id="s_main",
+    )
+    runtime.post_tool_call(
+        tool_name="process",
+        args={"action": "close", "session_id": "p_watch"},
+        session_id="s_main",
+    )
+
+    blocked = runtime.pre_tool_call(
+        tool_name="process",
+        args={"action": "wait", "session_id": "p_watch"},
+        session_id="s_main",
+    )
+    assert blocked["action"] == "block"
+    runtime.post_tool_call(
+        tool_name="process",
+        args={"action": "kill", "session_id": "p_watch"},
+        result={"status": "error", "error": "kill denied"},
+        session_id="s_main",
+    )
+    blocked = runtime.pre_tool_call(
+        tool_name="process",
+        args={"action": "wait", "session_id": "p_watch"},
+        session_id="s_main",
+    )
+    assert blocked["action"] == "block"
+    runtime.post_tool_call(
+        tool_name="process",
+        args={"action": "kill", "session_id": "p_watch"},
+        result=json.dumps({"status": "killed"}),
+        session_id="s_main",
+    )
+    assert runtime.pre_tool_call(
+        tool_name="process",
+        args={"action": "wait", "session_id": "p_watch"},
+        session_id="s_main",
+    ) is None
 
 
 def test_workflow_watcher_deadline_returns_attention(board):
@@ -2950,7 +4314,7 @@ def test_reconcile_adopts_structured_cli_completions_that_bypass_tool_hooks(boar
     assert sum(event["kind"] == "uc_completion_adopted" for event in events) == 2
 
 
-def test_reconcile_recovers_late_completion_metadata_after_protocol_block(board):
+def test_reconcile_recovers_late_completion_metadata_after_protocol_block(board, monkeypatch):
     from hermes_cli import kanban_db as kb
 
     runtime = runtime_module()
@@ -3010,6 +4374,34 @@ def test_reconcile_recovers_late_completion_metadata_after_protocol_block(board)
     kinds = [event["kind"] for event in runtime.workflow_events(workflow_id, board=board)]
     assert "uc_completion_adopted" in kinds
     assert "uc_terminal_recovered" in kinds
+
+    second = next(
+        row
+        for row in physical_rows(board, workflow_id)
+        if json.loads(row["body"])["ultracode"]["logical_node"] == "second"
+    )
+    finish(
+        board,
+        second,
+        {"value": "done", "verdict": "pass", "candidate_revision": "late-r2"},
+    )
+    real_append_terminal = runtime._append_terminal
+
+    def interrupted_terminal(*args, **kwargs):
+        raise RuntimeError("interrupted replacement terminal")
+
+    monkeypatch.setattr(runtime, "_append_terminal", interrupted_terminal)
+    with pytest.raises(RuntimeError, match="interrupted replacement terminal"):
+        runtime.reconcile(workflow_id, board=board)
+    interrupted = runtime.status_workflow(workflow_id, board=board)
+    assert interrupted["root_status"] == "done"
+    assert interrupted["status"] == "RUNNING"
+    assert interrupted["terminal"] is None
+
+    monkeypatch.setattr(runtime, "_append_terminal", real_append_terminal)
+    recovered_all = runtime.reconcile_all(board=board)
+    assert [item["workflow_id"] for item in recovered_all] == [workflow_id]
+    assert recovered_all[0]["status"] == "DONE"
 
 
 def test_post_tool_call_reconciles_explicit_kanban_completion(monkeypatch):
@@ -3121,7 +4513,7 @@ def test_plugin_manifest_is_minimal_and_valid():
 
     manifest = yaml.safe_load((PLUGIN / "plugin.yaml").read_text())
     assert manifest["name"] == "gpt56-ultracode-runtime"
-    assert manifest["version"] == "2.3.0"
+    assert manifest["version"] == "2.4.0"
     assert manifest["kind"] == "standalone"
     assert set(manifest["provides_tools"]) == {"ultracode_workflow", "ultracode_node"}
 
@@ -3140,7 +4532,7 @@ def test_dashboard_backend_and_desktop_run_view_are_wired(board):
     spec.loader.exec_module(module)
     paths = {route.path for route in module.router.routes}
     assert {"/health", "/workflows", "/workflows/{workflow_id}", "/workflows/{workflow_id}/events"} <= paths
-    assert manifest["version"] == "2.3.0"
+    assert manifest["version"] == "2.4.0"
     workflow_id = create(valid_spec(), board)["workflow_id"]
     status = runtime_module().status_workflow(workflow_id, board=board)
     result = subprocess.run(

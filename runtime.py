@@ -14,6 +14,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import sqlite3
 import stat
 import subprocess
@@ -35,7 +36,8 @@ SAVE_NAME_RE = re.compile(rf"^{ID_PATTERN}$")
 REF_RE = re.compile(rf"\$\{{nodes\.({ID_PATTERN})\.outputs\.({ID_PATTERN})\}}")
 ANY_REF_RE = re.compile(r"\$\{([^{}]+)\}")
 ARG_REF_RE = re.compile(r"\$\{args\.([a-z][a-z0-9_-]{0,63})\}")
-TOP_KEYS = {"schema", "name", "request", "budget", "nodes", "inputs", "size_guideline"}
+TOP_KEYS = {"schema", "name", "request", "budget", "nodes", "inputs", "size_guideline", "return"}
+RETURN_KEYS = {"node", "field"}
 BUDGET_KEYS = {"max_physical_nodes", "max_active", "max_elapsed_seconds"}
 INPUT_KEYS = {"type", "required", "default"}
 TASK_KEYS = {
@@ -110,11 +112,17 @@ SIZE_GUIDELINES = {
     "medium": {"maximum_exclusive": 15},
     "large": {"maximum_exclusive": 50},
 }
+MAX_COMPLETION_OUTPUT_BYTES = 64 * 1024
+MAX_DYNAMIC_OUTPUT_BYTES = 256 * 1024
+MAX_OUTPUT_DEPTH = 20
+MAX_OUTPUT_ITEMS = 10_000
+TERMINAL_RETURN_PATH = "terminal_result.return_value"
 CEILING_ENV = {
     key: f"HERMES_ULTRACODE_{key.upper()}" for key in DEFAULT_CEILINGS
 }
 LIFECYCLE_MARKER_ENV = "GPT56_ULTRACODE_ATTEMPT"
 _LOCK_STATE = threading.local()
+_WATCHER_PROCESSES: dict[str, str] = {}
 
 
 class WorkflowError(ValueError):
@@ -167,6 +175,36 @@ def _exact_json(value: object) -> str:
         )
     except (TypeError, ValueError) as exc:
         raise WorkflowError("value is outside the JSON domain") from exc
+
+
+def _enforce_json_bounds(
+    value: object,
+    *,
+    label: str,
+    max_bytes: int,
+    max_depth: int | None = MAX_OUTPUT_DEPTH,
+    max_items: int | None = MAX_OUTPUT_ITEMS,
+) -> None:
+    pending = [(value, 0)]
+    items = 1
+    while pending:
+        current, depth = pending.pop()
+        if max_depth is not None and depth > max_depth:
+            raise WorkflowError(f"{label} nesting exceeds {max_depth}")
+        if isinstance(current, dict):
+            items += len(current)
+            if max_items is not None and items > max_items:
+                raise WorkflowError(f"{label} contains more than {max_items} values")
+            pending.extend((item, depth + 1) for item in current.values())
+        elif isinstance(current, (list, tuple)):
+            items += len(current)
+            if max_items is not None and items > max_items:
+                raise WorkflowError(f"{label} contains more than {max_items} values")
+            pending.extend((item, depth + 1) for item in current)
+        elif isinstance(current, str) and len(current) > max_bytes:
+            raise WorkflowError(f"{label} exceed {max_bytes} bytes")
+    if len(_exact_json(value).encode()) > max_bytes:
+        raise WorkflowError(f"{label} exceed {max_bytes} bytes")
 
 
 def canonical_json(value: object) -> str:
@@ -326,7 +364,7 @@ def _declared_outputs(node: dict[str, Any]) -> list[str]:
         return node["outputs"]
     if node["kind"] == "loop":
         return node["check"]["outputs"]
-    return ["results"]
+    return ["results", "verdict"]
 
 
 def _validate_agent(
@@ -584,6 +622,27 @@ def validate_spec(
         raise WorkflowError("workflow dependency cycle")
 
     ancestors = {node_id: _ancestors(node_id, deps) for node_id in by_id}
+    terminal_return = root.get("return")
+    if terminal_return is not None:
+        terminal_return = _mapping(terminal_return, "workflow.return")
+        _unknown(terminal_return, RETURN_KEYS, "workflow.return")
+        if set(terminal_return) != RETURN_KEYS:
+            raise WorkflowError("workflow.return requires node and field")
+        return_node = _id(terminal_return.get("node"), "workflow.return.node")
+        return_field = _id(terminal_return.get("field"), "workflow.return.field")
+        if return_node not in by_id:
+            raise WorkflowError(f"return uses unknown node {return_node}")
+        if "when" in by_id[return_node]:
+            raise WorkflowError("return node must not be conditional")
+        if return_field not in _declared_outputs(by_id[return_node]):
+            raise WorkflowError(f"return output is not declared: {return_node}.{return_field}")
+        if children[return_node]:
+            raise WorkflowError("return node must be terminal")
+        missing = sorted(set(by_id) - ancestors[return_node] - {return_node})
+        if missing:
+            raise WorkflowError(
+                "return node must depend on every workflow node: " + ", ".join(missing)
+            )
     for node_id, node in by_id.items():
         condition = node.get("when")
         if condition:
@@ -603,12 +662,18 @@ def validate_spec(
             prompt_values = [node["task"]["prompt"]]
         elif node["kind"] == "pipeline":
             prompt_values = [stage["prompt"] for stage in node["stages"]]
+        referenced_nodes: set[str] = set()
+        prompt_referenced_nodes: list[set[str]] = []
+        prompt_expressions: list[set[str]] = []
         for prompt in prompt_values:
-            for expression in ANY_REF_RE.findall(prompt):
+            expressions = set(ANY_REF_RE.findall(prompt))
+            prompt_expressions.append(expressions)
+            prompt_references: set[str] = set()
+            for expression in expressions:
                 if expression == "request" or (
                     node["kind"] in {"map", "pipeline"}
                     and expression in {"item", "index", "previous"}
-                ):
+                ) or (node["kind"] == "loop" and expression == "previous"):
                     continue
                 if expression.startswith("args."):
                     argument = expression[5:]
@@ -619,6 +684,8 @@ def validate_spec(
                 if not match:
                     raise WorkflowError(f"unsupported data reference: {expression}")
                 source, field = match.groups()
+                referenced_nodes.add(source)
+                prompt_references.add(source)
                 if source not in by_id:
                     raise WorkflowError(f"reference uses unknown node {source}")
                 if source not in ancestors[node_id]:
@@ -626,6 +693,62 @@ def validate_spec(
                 outputs = _declared_outputs(by_id[source])
                 if field not in outputs:
                     raise WorkflowError(f"reference output not_declared: {source}.{field}")
+            prompt_referenced_nodes.append(prompt_references)
+        if node["kind"] == "task" and node["mode"] == "synthesize":
+            missing = sorted(
+                parent
+                for parent in deps[node_id]
+                if "when" not in by_id[parent] and parent not in referenced_nodes
+            )
+            if missing:
+                raise WorkflowError(
+                    "synthesis must reference unconditional direct parent outputs: "
+                    + ", ".join(missing)
+                )
+        elif node["kind"] in {"map", "pipeline"}:
+            templates = [node["task"]] if node["kind"] == "map" else node["stages"]
+            for index, template in enumerate(templates):
+                if template["mode"] != "synthesize":
+                    continue
+                if index == 0:
+                    if "item" not in prompt_expressions[index]:
+                        raise WorkflowError(
+                            "dynamic synthesis stage 0 must reference ${item}"
+                        )
+                    consumed = set(prompt_referenced_nodes[index])
+                    consumed.add(node["items"]["node"])
+                    missing = sorted(
+                        parent
+                        for parent in deps[node_id]
+                        if "when" not in by_id[parent] and parent not in consumed
+                    )
+                    if missing:
+                        raise WorkflowError(
+                            "dynamic synthesis must consume direct parent outputs: "
+                            + ", ".join(missing)
+                        )
+                elif "previous" not in prompt_expressions[index]:
+                    raise WorkflowError(
+                        f"pipeline synthesis stage {index} must reference ${{previous}}"
+                    )
+        elif node["kind"] == "loop":
+            check, fix = node["check"], node["fix"]
+            if check["mode"] == "synthesize":
+                missing = sorted(
+                    parent
+                    for parent in deps[node_id]
+                    if "when" not in by_id[parent]
+                    and parent not in prompt_referenced_nodes[0]
+                )
+                if missing:
+                    raise WorkflowError(
+                        "loop check synthesis must reference direct parent outputs: "
+                        + ", ".join(missing)
+                    )
+                if node["max_iterations"] > 1 and "previous" not in prompt_expressions[0]:
+                    raise WorkflowError("loop synthesis check must reference ${previous}")
+            if fix["mode"] == "synthesize" and "previous" not in prompt_expressions[1]:
+                raise WorkflowError("loop synthesis fix must reference ${previous}")
 
     write_nodes = [
         (node_id, node)
@@ -932,15 +1055,7 @@ def workflow_lock(workflow_id: str, *, board: str | None = None):
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def _append_uc_event(
-    conn,
-    task_id: str,
-    kind: str,
-    payload: dict[str, Any],
-    *,
-    run_id: int | None = None,
-) -> None:
-    kb = _kanban()
+def _validate_uc_event_schema(conn) -> None:
     required = {
         "tasks": {"id", "status", "body", "idempotency_key"},
         "task_runs": {"id", "task_id", "metadata", "status"},
@@ -951,6 +1066,18 @@ def _append_uc_event(
         missing = columns - actual
         if missing:
             raise WorkflowError(f"Kanban schema drift in {table}: missing {sorted(missing)}")
+
+
+def _append_uc_event(
+    conn,
+    task_id: str,
+    kind: str,
+    payload: dict[str, Any],
+    *,
+    run_id: int | None = None,
+) -> None:
+    kb = _kanban()
+    _validate_uc_event_schema(conn)
     with kb.write_txn(conn):
         kb._append_event(conn, task_id, kind, _redact(payload), run_id=run_id)
 
@@ -1142,9 +1269,33 @@ def _completion_metadata(
         raise WorkflowError(f"completion must provide exactly declared outputs: {sorted(declared or [])}")
     if not isinstance(artifacts, list) or not all(isinstance(item, str) for item in artifacts):
         raise WorkflowError("completion artifacts must be a list of paths")
+    raw_verdict = verdict.strip()
+    _enforce_json_bounds(outputs, label="completion outputs", max_bytes=MAX_COMPLETION_OUTPUT_BYTES)
+    _enforce_json_bounds(
+        {"verdict": raw_verdict, "outputs": outputs, "artifacts": artifacts},
+        label="completion envelope",
+        max_bytes=MAX_COMPLETION_OUTPUT_BYTES,
+        max_depth=None,
+        max_items=None,
+    )
     safe_outputs = _redact(outputs)
     if not isinstance(safe_outputs, dict):
         raise WorkflowError("completion outputs are invalid")
+    _enforce_json_bounds(
+        safe_outputs,
+        label="completion outputs",
+        max_bytes=MAX_COMPLETION_OUTPUT_BYTES,
+    )
+    safe_verdict = _redact(raw_verdict)
+    if not isinstance(safe_verdict, str):
+        raise WorkflowError("redacted completion verdict must remain a string")
+    _enforce_json_bounds(
+        {"verdict": safe_verdict, "outputs": safe_outputs, "artifacts": artifacts},
+        label="completion envelope",
+        max_bytes=MAX_COMPLETION_OUTPUT_BYTES,
+        max_depth=None,
+        max_items=None,
+    )
     artifact_digests: dict[str, str] = {}
     artifact_paths = []
     for raw_path in artifacts:
@@ -1153,16 +1304,26 @@ def _completion_metadata(
             raise WorkflowError(f"declared artifact does not exist: {raw_path}")
         artifact_paths.append(str(path))
         artifact_digests[str(path)] = _hash_file(path)
+    digest_envelope = {
+        "verdict": safe_verdict,
+        "outputs": safe_outputs,
+        "artifact_digests": artifact_digests,
+    }
+    _enforce_json_bounds(
+        digest_envelope,
+        label="completion envelope",
+        max_bytes=MAX_COMPLETION_OUTPUT_BYTES,
+        max_depth=None,
+        max_items=None,
+    )
     identity = packet["ultracode"]
     metadata = {
         "ultracode": {
             **identity,
             "task_id": task_id,
-            "verdict": verdict.strip(),
+            "verdict": safe_verdict,
             "outputs": safe_outputs,
-            "output_digest": digest(
-                {"verdict": verdict.strip(), "outputs": safe_outputs, "artifact_digests": artifact_digests}
-            ),
+            "output_digest": digest(digest_envelope),
             "artifact_digests": artifact_digests,
             **(
                 {"candidate_revision": safe_outputs["candidate_revision"]}
@@ -1173,6 +1334,13 @@ def _completion_metadata(
     }
     if artifact_paths:
         metadata["artifacts"] = artifact_paths
+    _enforce_json_bounds(
+        metadata,
+        label="completion metadata",
+        max_bytes=MAX_COMPLETION_OUTPUT_BYTES,
+        max_depth=None,
+        max_items=None,
+    )
     return metadata
 
 
@@ -1186,6 +1354,25 @@ def _adopt_structured_cli_completion(conn, row, workflow_id: str) -> bool:
     unknown = set(submission) - {"verdict", "outputs", "artifacts"}
     if unknown:
         raise WorkflowError(f"ultracode_submission has unknown fields: {sorted(unknown)}")
+    raw_summary = row["summary"]
+    if not isinstance(raw_summary, str) or not raw_summary.strip():
+        raise WorkflowError("structured completion summary must be a non-empty string")
+    raw_summary = raw_summary.strip()
+    _enforce_json_bounds(
+        {
+            "summary": raw_summary,
+            "verdict": submission.get("verdict"),
+            "outputs": submission.get("outputs"),
+            "artifacts": submission.get("artifacts", []),
+        },
+        label="completion envelope",
+        max_bytes=MAX_COMPLETION_OUTPUT_BYTES,
+        max_depth=None,
+        max_items=None,
+    )
+    safe_summary = _redact(raw_summary)
+    if not isinstance(safe_summary, str):
+        raise WorkflowError("redacted completion summary must remain a string")
     packet = _packet(row)
     if packet["ultracode"].get("workflow_id") != workflow_id:
         raise WorkflowError(f"managed task {row['id']} packet workflow does not match")
@@ -1196,14 +1383,43 @@ def _adopt_structured_cli_completion(conn, row, workflow_id: str) -> bool:
         outputs=submission.get("outputs"),
         artifacts=submission.get("artifacts", []),
     )
+    _enforce_json_bounds(
+        {"summary": safe_summary, "metadata": normalized},
+        label="completion envelope",
+        max_bytes=MAX_COMPLETION_OUTPUT_BYTES,
+        max_depth=None,
+        max_items=None,
+    )
     encoded = canonical_json(normalized)
     original = row["metadata"]
+    completed_event = conn.execute(
+        "SELECT id, payload FROM task_events "
+        "WHERE task_id=? AND run_id=? AND kind='completed' ORDER BY id DESC LIMIT 1",
+        (row["id"], row["run_id"]),
+    ).fetchone()
+    encoded_event = None
+    if completed_event is not None:
+        try:
+            event_payload = json.loads(completed_event["payload"] or "")
+        except json.JSONDecodeError as exc:
+            raise WorkflowError("structured completion event payload is corrupt") from exc
+        if not isinstance(event_payload, dict):
+            raise WorkflowError("structured completion event payload is invalid")
+        encoded_event = canonical_json({**event_payload, "summary": safe_summary})
     kb = _kanban()
     with kb.write_txn(conn):
         changed = conn.execute(
-            "UPDATE task_runs SET metadata=? WHERE id=? AND task_id=? AND status='done' AND metadata=?",
-            (encoded, row["run_id"], row["id"], original),
+            "UPDATE task_runs SET summary=?, metadata=? "
+            "WHERE id=? AND task_id=? AND status='done' AND summary=? AND metadata=?",
+            (safe_summary, encoded, row["run_id"], row["id"], row["summary"], original),
         ).rowcount
+        if changed and completed_event is not None:
+            event_changed = conn.execute(
+                "UPDATE task_events SET payload=? WHERE id=? AND payload=?",
+                (encoded_event, completed_event["id"], completed_event["payload"]),
+            ).rowcount
+            if event_changed != 1:
+                raise WorkflowError("structured completion event changed during adoption")
     if changed:
         _append_uc_event(
             conn,
@@ -1280,6 +1496,15 @@ def _completed_row_error(
         current = _dynamic_result(events, evidence["logical_node"])
         if current is None or current.get("output_digest") != evidence.get("output_digest"):
             return f"managed task {row['id']} dynamic parent evidence is stale"
+        failed_task_ids = _dynamic_failure_task_ids(events, evidence["logical_node"])
+        if "failed_task_ids" in evidence and evidence["failed_task_ids"] != failed_task_ids:
+            return f"managed task {row['id']} dynamic parent failure identity is stale"
+        if (
+            "failed_task_ids" not in evidence
+            and failed_task_ids
+            and _dynamic_explicit_verdicts(current)
+        ):
+            return f"managed task {row['id']} dynamic parent failure identity is stale"
         parent_outputs.append(evidence)
     expected_input = digest(
         {
@@ -1366,6 +1591,46 @@ def _dynamic_result(events, node_id: str) -> dict[str, Any] | None:
     return None
 
 
+def _row_verdicts(row) -> list[str]:
+    if row is None or row["status"] != "done":
+        return []
+    completion = _metadata(row).get("ultracode", {})
+    outputs = completion.get("outputs", {}) if isinstance(completion, dict) else {}
+    return [
+        value.strip()
+        for value in (
+            completion.get("verdict") if isinstance(completion, dict) else None,
+            outputs.get("verdict") if isinstance(outputs, dict) else None,
+        )
+        if isinstance(value, str) and value.strip()
+    ]
+
+
+def _dynamic_explicit_verdicts(dynamic: dict[str, Any]) -> list[str]:
+    outputs = dynamic.get("outputs", {})
+    return [
+        value.strip()
+        for value in (
+            dynamic.get("verdict"),
+            outputs.get("verdict") if isinstance(outputs, dict) else None,
+        )
+        if isinstance(value, str) and value.strip()
+    ]
+
+
+def _dynamic_verdict(dynamic: dict[str, Any], physical, events, node_id: str) -> str:
+    explicit = _dynamic_explicit_verdicts(dynamic)
+    if explicit:
+        return next((value for value in explicit if value.casefold() != "pass"), "pass")
+    row_verdicts = [value for row in physical for value in _row_verdicts(row)]
+    non_pass = next((value for value in row_verdicts if value.casefold() != "pass"), None)
+    if non_pass:
+        return non_pass
+    if _dynamic_failures(events or [], node_id):
+        return "changes_required"
+    return "pass"
+
+
 def _paused(events) -> bool:
     for event in reversed(events):
         if event.kind == "uc_paused":
@@ -1389,15 +1654,27 @@ def _stopped_nodes(events) -> set[str | None]:
 
 
 def _pending_control(events) -> str | None:
-    pending: str | None = None
+    pending_stops: set[str | None] = set()
+    cancel_pending = False
     for event in events:
+        payload = _event_payload(event)
+        node_id = payload.get("logical_node")
+        scope = node_id if isinstance(node_id, str) else None
         if event.kind == "uc_stop_pending":
-            pending = "STOP_PENDING"
+            pending_stops.add(scope)
         elif event.kind == "uc_cancel_pending":
-            pending = "CANCEL_PENDING"
-        elif event.kind in {"uc_stopped", "uc_restarted", "uc_resumed", "uc_terminal"}:
-            pending = None
-    return pending
+            cancel_pending = True
+        elif event.kind == "uc_stopped":
+            if scope is None:
+                pending_stops.clear()
+            else:
+                pending_stops.discard(scope)
+        elif event.kind == "uc_terminal":
+            pending_stops.clear()
+            cancel_pending = False
+    if cancel_pending:
+        return "CANCEL_PENDING"
+    return "STOP_PENDING" if pending_stops else None
 
 
 def _cancellation_requested(events) -> bool:
@@ -1459,26 +1736,54 @@ def _result_view(rows_by_logical: dict[str, list[Any]], events=None) -> dict[str
         payload = _event_payload(event)
         node_id = payload.get("logical_node")
         if isinstance(node_id, str):
+            outputs = payload.get("outputs", {})
             results[node_id] = {
                 "task_id": None,
-                "verdict": "pass",
-                "outputs": payload.get("outputs", {}),
+                "verdict": _dynamic_verdict(
+                    payload, rows_by_logical.get(node_id, []), events, node_id
+                ),
+                "outputs": outputs,
                 "output_digest": payload.get("output_digest"),
                 "artifact_digests": {},
             }
     return results
 
 
-def _terminal_result(spec: dict[str, Any], rows_by_logical) -> dict[str, Any] | None:
-    dependencies = {
-        dependency
-        for node in spec["nodes"]
-        for dependency in node.get("needs", [])
-    }
-    sinks = [node["id"] for node in spec["nodes"] if node["id"] not in dependencies]
-    if len(sinks) != 1:
-        return None
-    logical_node = sinks[0]
+def _terminal_result(spec: dict[str, Any], rows_by_logical, events=None) -> dict[str, Any] | None:
+    terminal_return = spec.get("return")
+    if terminal_return:
+        logical_node = terminal_return["node"]
+    else:
+        dependencies = {
+            dependency
+            for node in spec["nodes"]
+            for dependency in node.get("needs", [])
+        }
+        sinks = [node["id"] for node in spec["nodes"] if node["id"] not in dependencies]
+        if len(sinks) != 1:
+            return None
+        logical_node = sinks[0]
+
+    dynamic = _dynamic_result(events, logical_node)
+    if dynamic is not None:
+        outputs = dynamic.get("outputs", {})
+        if not isinstance(outputs, dict) or not dynamic.get("output_digest"):
+            return None
+        result = {
+            "logical_node": logical_node,
+            "task_id": None,
+            "verdict": _dynamic_verdict(
+                dynamic, rows_by_logical.get(logical_node, []), events, logical_node
+            ),
+            "summary": f"{logical_node} returned durable dynamic output",
+            "output_digest": dynamic["output_digest"],
+        }
+        if terminal_return:
+            if terminal_return["field"] not in outputs:
+                return None
+            result["return_value"] = outputs[terminal_return["field"]]
+        return result
+
     done = [row for row in rows_by_logical.get(logical_node, []) if row["status"] == "done"]
     if not done:
         return None
@@ -1490,13 +1795,19 @@ def _terminal_result(spec: dict[str, Any], rows_by_logical) -> dict[str, Any] | 
         (line.strip() for line in str(row["summary"] or "").splitlines() if line.strip()),
         "",
     )[:400]
-    return {
+    result = {
         "logical_node": logical_node,
         "task_id": row["id"],
         "verdict": completion.get("verdict"),
         "summary": summary,
         "output_digest": completion["output_digest"],
     }
+    if terminal_return:
+        outputs = completion.get("outputs", {})
+        if terminal_return["field"] not in outputs:
+            return None
+        result["return_value"] = outputs[terminal_return["field"]]
+    return result
 
 
 def _append_terminal(
@@ -1632,12 +1943,14 @@ def _materialize_task(
             dynamic = _dynamic_result(events, parent)
             if dynamic is not None:
                 parent_rows.extend(done)
-                dynamic_parent_outputs.append(
-                    {
-                        "logical_node": parent,
-                        "output_digest": dynamic.get("output_digest"),
-                    }
-                )
+                evidence = {
+                    "logical_node": parent,
+                    "output_digest": dynamic.get("output_digest"),
+                }
+                failed_task_ids = _dynamic_failure_task_ids(events, parent)
+                if failed_task_ids:
+                    evidence["failed_task_ids"] = failed_task_ids
+                dynamic_parent_outputs.append(evidence)
             elif done:
                 parent_rows.append(done[-1])
     prompt = (
@@ -1788,8 +2101,21 @@ def _advance_loop(
     spec: dict[str, Any],
     node: dict[str, Any],
     rows_by_logical: dict[str, list[Any]],
+    events,
 ) -> str:
     """Advance one bounded loop edge. Returns progress, waiting, or terminal."""
+    def resolved_agent(part: str, *, needs: list[str], previous: dict[str, Any] | None):
+        agent = _loop_agent(node, part, needs=needs)
+        agent["prompt"] = _resolve_prompt(
+            agent["prompt"],
+            spec["request"],
+            rows_by_logical,
+            events,
+            arguments=spec.get("_arguments", {}),
+            dynamic_values={"previous": canonical_json(previous)},
+        )
+        return agent
+
     rows = rows_by_logical.get(node["id"], [])
     if not rows:
         _materialize_task(
@@ -1797,9 +2123,15 @@ def _advance_loop(
             workflow_id=workflow_id,
             root=root,
             spec=spec,
-            node=_loop_agent(node, "check", needs=list(node.get("needs", []))),
+            node=resolved_agent(
+                "check",
+                needs=list(node.get("needs", [])),
+                previous=None,
+            ),
             rows_by_logical=rows_by_logical,
+            events=events,
             physical_node=f"{node['id']}.check.0",
+            prompt_resolved=True,
         )
         return "progress"
     latest = rows[-1]
@@ -1832,11 +2164,12 @@ def _advance_loop(
             workflow_id=workflow_id,
             root=root,
             spec=spec,
-            node=_loop_agent(node, "fix", needs=[]),
+            node=resolved_agent("fix", needs=[], previous=outputs),
             rows_by_logical=rows_by_logical,
             physical_node=f"{node['id']}.fix.{iteration}",
             iteration=iteration,
             parent_rows_override=[latest],
+            prompt_resolved=True,
         )
         return "progress"
 
@@ -1926,11 +2259,12 @@ def _advance_loop(
         workflow_id=workflow_id,
         root=root,
         spec=spec,
-        node=_loop_agent(node, "check", needs=[]),
+        node=resolved_agent("check", needs=[], previous=outputs),
         rows_by_logical=rows_by_logical,
         physical_node=f"{node['id']}.check.{iteration + 1}",
         iteration=iteration + 1,
         parent_rows_override=[latest],
+        prompt_resolved=True,
     )
     return "progress"
 
@@ -1996,6 +2330,14 @@ def _dynamic_failures(events, node_id: str) -> dict[int, dict[str, Any]]:
     return failures
 
 
+def _dynamic_failure_task_ids(events, node_id: str) -> list[str]:
+    return [
+        payload["task_id"]
+        for _, payload in sorted(_dynamic_failures(events or [], node_id).items())
+        if isinstance(payload.get("task_id"), str)
+    ]
+
+
 def _task_block_reason(conn, task_id: str) -> str:
     for event in reversed(_kanban().list_events(conn, task_id)):
         if event.kind == "blocked":
@@ -2003,6 +2345,50 @@ def _task_block_reason(conn, task_id: str) -> str:
             if isinstance(reason, str) and reason:
                 return reason
     return "dynamic item blocked"
+
+
+def _record_dynamic_failure(
+    conn,
+    *,
+    workflow_id: str,
+    node_id: str,
+    index: int,
+    row,
+) -> bool:
+    reason = _task_block_reason(conn, row["id"])
+    redacted_payload = _redact(
+        {"logical_node": node_id, "index": index, "task_id": row["id"], "reason": reason}
+    )
+    assert isinstance(redacted_payload, dict)
+    payload: dict[str, Any] = redacted_payload
+    if row["status"] == "archived":
+        _append_uc_event(conn, workflow_id, "uc_dynamic_item_failed", payload)
+        return True
+    if row["status"] != "blocked":
+        return False
+
+    kb = _kanban()
+    _validate_uc_event_schema(conn)
+    with kb.write_txn(conn):
+        archived = conn.execute(
+            "UPDATE tasks SET status = 'archived', "
+            "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL "
+            "WHERE id = ? AND status = 'blocked'",
+            (row["id"],),
+        )
+        if archived.rowcount != 1:
+            return False
+        run_id = kb._end_run(
+            conn,
+            row["id"],
+            outcome="reclaimed",
+            status="reclaimed",
+            summary="task archived with run still active",
+        )
+        kb._append_event(conn, row["id"], "archived", None, run_id=run_id)
+        kb._append_event(conn, workflow_id, "uc_dynamic_item_failed", payload)
+    kb.recompute_ready(conn)
+    return True
 
 
 def _finish_dynamic(
@@ -2017,8 +2403,19 @@ def _finish_dynamic(
     final_stage = len(node.get("stages", [])) - 1
     failures = _dynamic_failures(events, node["id"])
     results = []
+    verdicts = []
     for index in range(len(items)):
         if index in failures:
+            if node["kind"] == "pipeline":
+                for stage_index in range(len(node["stages"])):
+                    verdicts.extend(
+                        _row_verdicts(
+                            rows_by_physical.get(
+                                f"{node['id']}.stage.{stage_index}.item.{index}"
+                            )
+                        )
+                    )
+            verdicts.append("changes_required")
             results.append({"error": failures[index]["reason"]})
             continue
         physical = (
@@ -2029,9 +2426,33 @@ def _finish_dynamic(
         row = rows_by_physical.get(physical)
         if row is None or row["status"] != "done":
             return "waiting"
-        outputs = _metadata(row).get("ultracode", {}).get("outputs", {})
+        completion = _metadata(row).get("ultracode", {})
+        outputs = completion.get("outputs", {})
         results.append(outputs if isinstance(outputs, dict) else {})
-    outputs = {"results": results}
+        verdict_rows = [row]
+        if node["kind"] == "pipeline":
+            verdict_rows = [
+                rows_by_physical.get(f"{node['id']}.stage.{stage_index}.item.{index}")
+                for stage_index in range(len(node["stages"]))
+            ]
+        for verdict_row in verdict_rows:
+            if verdict_row is None or verdict_row["status"] != "done":
+                return "waiting"
+            verdicts.extend(_row_verdicts(verdict_row))
+    aggregate_verdict = next(
+        (value for value in verdicts if value.casefold() != "pass"),
+        "pass",
+    )
+    outputs = {"results": results, "verdict": aggregate_verdict}
+    try:
+        _enforce_json_bounds(
+            outputs,
+            label="dynamic aggregate outputs",
+            max_bytes=MAX_DYNAMIC_OUTPUT_BYTES,
+            max_depth=MAX_OUTPUT_DEPTH + 2,
+        )
+    except WorkflowError as exc:
+        raise BudgetExhausted(str(exc)) from exc
     _append_uc_event(
         conn,
         workflow_id,
@@ -2039,6 +2460,7 @@ def _finish_dynamic(
         {
             "logical_node": node["id"],
             "count": len(items),
+            "verdict": aggregate_verdict,
             "outputs": outputs,
             "output_digest": digest(outputs),
         },
@@ -2080,19 +2502,18 @@ def _advance_dynamic(
             row = by_physical.get(physical)
             if row is not None:
                 if (
-                    row["status"] == "blocked"
+                    row["status"] in {"blocked", "archived"}
                     and node.get("failure_policy", "fail_fast") == "continue"
                     and index not in failures
                 ):
-                    reason = _task_block_reason(conn, row["id"])
-                    _kanban().archive_task(conn, row["id"])
-                    _append_uc_event(
+                    recorded = _record_dynamic_failure(
                         conn,
-                        workflow_id,
-                        "uc_dynamic_item_failed",
-                        {"logical_node": node["id"], "index": index, "task_id": row["id"], "reason": reason},
+                        workflow_id=workflow_id,
+                        node_id=node["id"],
+                        index=index,
+                        row=row,
                     )
-                    return "progress"
+                    return "progress" if recorded else "waiting"
                 continue
             template = node["task"]
             _materialize_task(
@@ -2139,18 +2560,17 @@ def _advance_dynamic(
             row = by_physical.get(physical)
             if (
                 row is not None
-                and row["status"] == "blocked"
+                and row["status"] in {"blocked", "archived"}
                 and node.get("failure_policy", "fail_fast") == "continue"
             ):
-                reason = _task_block_reason(conn, row["id"])
-                _kanban().archive_task(conn, row["id"])
-                _append_uc_event(
+                recorded = _record_dynamic_failure(
                     conn,
-                    workflow_id,
-                    "uc_dynamic_item_failed",
-                    {"logical_node": node["id"], "index": index, "task_id": row["id"], "reason": reason},
+                    workflow_id=workflow_id,
+                    node_id=node["id"],
+                    index=index,
+                    row=row,
                 )
-                return "progress"
+                return "progress" if recorded else "waiting"
             if row is None:
                 if stage_index and (previous_row is None or previous_row["status"] != "done"):
                     break
@@ -2402,7 +2822,20 @@ def start_workflow(
     bound = _bind_arguments(validated, arguments)
     if approval_token != digest(bound):
         raise WorkflowError("approval token does not match the immutable workflow preview")
-    return _create_bound_workflow(bound, board=board)
+    result = _create_bound_workflow(bound, board=board)
+    result["background_handoff"] = watch_handoff(result["workflow_id"], board=board)
+    return result
+
+
+def watch_handoff(workflow_id: str, *, board: str | None = None) -> dict[str, Any]:
+    argv = ["hermes", "ultracode", "watch", workflow_id]
+    if board:
+        argv.extend(["--board", board])
+    return {
+        "argv": argv,
+        "terminal": {"background": True, "notify_on_complete": True},
+        "return_now": True,
+    }
 
 
 def status_workflow(workflow_id: str, *, board: str | None = None) -> dict[str, Any]:
@@ -2412,6 +2845,17 @@ def status_workflow(workflow_id: str, *, board: str | None = None) -> dict[str, 
         root, spec, events = _load_root(conn, workflow_id)
         rows = _managed_rows(conn, workflow_id)
         rows_by_logical = _by_logical(rows)
+        continued_dynamic_nodes = {
+            node["id"]
+            for node in spec["nodes"]
+            if node["kind"] in {"map", "pipeline"}
+            and node.get("failure_policy") == "continue"
+        }
+        unreconciled_continue_block = any(
+            row["status"] == "blocked"
+            and _packet(row)["ultracode"]["logical_node"] in continued_dynamic_nodes
+            for row in rows
+        )
         skipped = _skipped(events)
         passed_loops = _loop_passed(events)
         dynamic_done = {
@@ -2424,6 +2868,7 @@ def status_workflow(workflow_id: str, *, board: str | None = None) -> dict[str, 
         stop_held = _stop_held_tasks(events)
         approved = _approved_nodes(events)
         terminal = _terminal_event(events)
+        root_done_without_terminal = root.status == "done" and terminal is None
         pending_control = _pending_control(events)
         logical: dict[str, str] = {}
         for node in spec["nodes"]:
@@ -2452,12 +2897,16 @@ def status_workflow(workflow_id: str, *, board: str | None = None) -> dict[str, 
         elif pending_control:
             status = pending_control
         elif root.status == "done":
-            status = "DONE"
+            status = "RUNNING"
         elif paused:
             status = "PAUSED"
         elif None in stopped_nodes:
             status = "STOPPED"
-        elif any(row["status"] == "blocked" for row in rows):
+        elif any(
+            row["status"] == "blocked"
+            and _packet(row)["ultracode"]["logical_node"] not in continued_dynamic_nodes
+            for row in rows
+        ):
             status = "BLOCKED"
         else:
             waiting = any(
@@ -2485,7 +2934,7 @@ def status_workflow(workflow_id: str, *, board: str | None = None) -> dict[str, 
                 "total": len(logical),
             },
             "results": results,
-            "terminal_result": _terminal_result(spec, rows_by_logical),
+            "terminal_result": _terminal_result(spec, rows_by_logical, events),
             "physical": [
                 {
                     "task_id": row["id"],
@@ -2502,7 +2951,9 @@ def status_workflow(workflow_id: str, *, board: str | None = None) -> dict[str, 
             "terminal": terminal,
             "latest_event_id": events[-1].id if events else 0,
             "elapsed_seconds": max(0, int(time.time()) - int(root.created_at)),
-            "reconcile_needed": any(value == "pending" for value in logical.values()),
+            "reconcile_needed": root_done_without_terminal
+            or unreconciled_continue_block
+            or any(value == "pending" for value in logical.values()),
         }
     finally:
         conn.close()
@@ -2549,22 +3000,53 @@ def wait_for_workflow(
                     "kind": "watch_timeout",
                     "reason": f"watch deadline reached while workflow remains {state}",
                 }
-            notification = _redact(
-                {
-                    "workflow_id": workflow_id,
-                    "watch_status": "terminal" if state in FINAL_STATUSES else "attention",
-                    "status": state,
-                    "progress": status["progress"],
-                    "latest_event_id": status["latest_event_id"],
-                    "terminal": status["terminal"],
-                    "result": status["terminal_result"] if state in FINAL_STATUSES else None,
-                    "attention": attention,
+            terminal = status["terminal"]
+            if isinstance(terminal, dict):
+                terminal = {
+                    key: terminal[key]
+                    for key in ("status", "reason", "logical_node")
+                    if key in terminal
                 }
-            )
+                if isinstance(terminal.get("reason"), str):
+                    terminal["reason"] = terminal["reason"][:256]
+            terminal_result = status["terminal_result"] if state in FINAL_STATUSES else None
+            result_ref = None
+            if isinstance(terminal_result, dict):
+                has_return = "return_value" in terminal_result
+                terminal_result = {
+                    key: terminal_result[key]
+                    for key in ("logical_node", "task_id", "verdict", "summary", "output_digest")
+                    if key in terminal_result
+                }
+                if isinstance(terminal_result.get("verdict"), str):
+                    terminal_result["verdict"] = terminal_result["verdict"][:256]
+                if has_return:
+                    result_ref = {
+                        "action": "status",
+                        "workflow_id": workflow_id,
+                        "path": TERMINAL_RETURN_PATH,
+                    }
+                    if board is not None:
+                        result_ref["board"] = board
+            payload = {
+                "workflow_id": workflow_id,
+                "watch_status": "terminal" if state in FINAL_STATUSES else "attention",
+                "status": state,
+                "progress": status["progress"],
+                "latest_event_id": status["latest_event_id"],
+                "terminal": terminal,
+                "result": terminal_result,
+                "attention": attention,
+            }
+            if result_ref is not None:
+                payload["result_ref"] = result_ref
+            notification = _redact(payload)
             assert isinstance(notification, dict)
             return notification
         time.sleep(interval_seconds)
         status = status_workflow(workflow_id, board=board)
+        if status["root_status"] == "done" and status["terminal"] is None:
+            status = reconcile(workflow_id, board=board)
 
 
 def lifecycle_observe(task_id: str = "", board: str | None = None, **event: Any) -> dict[str, Any]:
@@ -2892,6 +3374,23 @@ def health(*, board: str | None = None) -> dict[str, Any]:
     }
 
 
+def _all_logical_nodes_complete(spec: dict[str, Any], rows: list[Any], events: list[Any]) -> bool:
+    node_by_id = {node["id"]: node for node in spec["nodes"]}
+    rows_by_logical = _by_logical(rows)
+    completed = _skipped(events) | _loop_passed(events) | {
+        _event_payload(event).get("logical_node")
+        for event in events
+        if event.kind == "uc_dynamic_done"
+    }
+    completed.update(
+        node_id
+        for node_id, physical in rows_by_logical.items()
+        if node_by_id[node_id]["kind"] == "task"
+        and any(row["status"] == "done" for row in physical)
+    )
+    return all(node["id"] in completed for node in spec["nodes"])
+
+
 def reconcile_all(*, board: str | None = None) -> list[dict[str, Any]]:
     kb = _kanban()
     conn = kb.connect(board=board)
@@ -2901,18 +3400,43 @@ def reconcile_all(*, board: str | None = None) -> list[dict[str, Any]]:
             for row in conn.execute(
                 "SELECT DISTINCT e.task_id FROM task_events e "
                 "JOIN tasks t ON t.id=e.task_id "
-                "WHERE e.kind='uc_created' AND t.status NOT IN ('done','archived') "
+                "WHERE e.kind='uc_created' AND t.status != 'archived' "
                 "ORDER BY e.task_id"
             ).fetchall()
         ]
         workflow_ids = []
+        malformed_ids = []
         for workflow_id in candidates:
-            terminal = _terminal_event(kb.list_events(conn, workflow_id))
-            if terminal is None or _recoverable_completion_terminal(terminal):
-                workflow_ids.append(workflow_id)
+            try:
+                terminal = _terminal_event(kb.list_events(conn, workflow_id))
+                if terminal is None or _recoverable_completion_terminal(terminal):
+                    workflow_ids.append(workflow_id)
+            except Exception:
+                malformed_ids.append(workflow_id)
     finally:
         conn.close()
-    return [reconcile(workflow_id, board=board) for workflow_id in workflow_ids]
+    reconciled: list[dict[str, Any]] = [
+        {"workflow_id": workflow_id, "status": "RECOVERY_ERROR"}
+        for workflow_id in malformed_ids
+    ]
+    for workflow_id in workflow_ids:
+        try:
+            reconciled.append(reconcile(workflow_id, board=board))
+        except Exception:  # isolate malformed durable rows during the recovery sweep
+            reconciled.append({"workflow_id": workflow_id, "status": "RECOVERY_ERROR"})
+    return reconciled
+
+
+def reconcile_all_boards() -> list[dict[str, Any]]:
+    if os.environ.get("HERMES_KANBAN_DB"):
+        return reconcile_all()
+    reconciled: list[dict[str, Any]] = []
+    for metadata in _kanban().list_boards():
+        try:
+            reconciled.extend(reconcile_all(board=metadata["slug"]))
+        except Exception:  # one broken board must not starve the remaining boards
+            reconciled.append({"board": metadata["slug"], "status": "RECOVERY_ERROR"})
+    return reconciled
 
 
 def reconcile(workflow_id: str, *, board: str | None = None) -> dict[str, Any]:
@@ -2923,6 +3447,7 @@ def reconcile(workflow_id: str, *, board: str | None = None) -> dict[str, Any]:
             root, spec, events = _load_root(conn, workflow_id)
             terminal = _terminal_event(events)
             recoverable_terminal = _recoverable_completion_terminal(terminal)
+            rows: list[Any] = []
             if terminal is None or str(terminal.get("status", "")).upper() == "DONE" or recoverable_terminal:
                 rows = _managed_rows(conn, workflow_id)
                 try:
@@ -2960,7 +3485,16 @@ def reconcile(workflow_id: str, *, board: str | None = None) -> dict[str, Any]:
                     )
                     events = kb.list_events(conn, workflow_id)
                     terminal = None
-            if root.status == "done" or terminal:
+            if root.status == "done":
+                if terminal is None and _all_logical_nodes_complete(spec, rows, events):
+                    _append_terminal(
+                        conn,
+                        workflow_id,
+                        "DONE",
+                        "all required logical nodes completed",
+                    )
+                return status_workflow(workflow_id, board=board)
+            if terminal:
                 return status_workflow(workflow_id, board=board)
             if _pending_control(events) or _cancellation_requested(events):
                 return status_workflow(workflow_id, board=board)
@@ -3075,6 +3609,7 @@ def reconcile(workflow_id: str, *, board: str | None = None) -> dict[str, Any]:
                                 spec=spec,
                                 node=node,
                                 rows_by_logical=rows_by_logical,
+                                events=events,
                             )
                             if node["kind"] == "loop"
                             else _advance_dynamic(
@@ -3117,24 +3652,8 @@ def reconcile(workflow_id: str, *, board: str | None = None) -> dict[str, Any]:
 
             if not terminated:
                 rows = _managed_rows(conn, workflow_id)
-                rows_by_logical = _by_logical(rows)
                 events = kb.list_events(conn, workflow_id)
-                passed_loops = _loop_passed(events)
-                dynamic_done = {
-                    _event_payload(event).get("logical_node")
-                    for event in events
-                    if event.kind == "uc_dynamic_done"
-                }
-                done_tasks = {
-                    node_id
-                    for node_id, physical in rows_by_logical.items()
-                    if node_by_id[node_id]["kind"] == "task"
-                    and any(row["status"] == "done" for row in physical)
-                }
-                if all(
-                    node["id"] in done_tasks | skipped | passed_loops | dynamic_done
-                    for node in spec["nodes"]
-                ):
+                if _all_logical_nodes_complete(spec, rows, events):
                     kb.complete_task(
                         conn,
                         workflow_id,
@@ -3228,6 +3747,22 @@ def complete_current_node(
         if not isinstance(workflow_id, str):
             raise WorkflowError("managed packet is missing workflow identity")
         _load_root(conn, workflow_id)
+        raw_summary = summary.strip()
+        _enforce_json_bounds(
+            {
+                "summary": raw_summary,
+                "verdict": verdict,
+                "outputs": outputs,
+                "artifacts": artifacts,
+            },
+            label="completion envelope",
+            max_bytes=MAX_COMPLETION_OUTPUT_BYTES,
+            max_depth=None,
+            max_items=None,
+        )
+        safe_summary = _redact(raw_summary)
+        if not isinstance(safe_summary, str):
+            raise WorkflowError("redacted completion summary must remain a string")
         metadata = _completion_metadata(
             packet,
             task_id=task_id,
@@ -3235,11 +3770,18 @@ def complete_current_node(
             outputs=outputs,
             artifacts=artifacts,
         )
+        _enforce_json_bounds(
+            {"summary": safe_summary, "metadata": metadata},
+            label="completion envelope",
+            max_bytes=MAX_COMPLETION_OUTPUT_BYTES,
+            max_depth=None,
+            max_items=None,
+        )
         expected_run_id = _authorize_active_claim(task, task_id, expected_run_id)
         completed = kb.complete_task(
             conn,
             task_id,
-            summary=summary.strip(),
+            summary=safe_summary,
             metadata=metadata,
             expected_run_id=expected_run_id,
         )
@@ -3265,6 +3807,24 @@ def block_current_node(
         raise WorkflowError("block reason must be a non-empty string")
     if kind not in {"dependency", "needs_input", "capability", "transient"}:
         raise WorkflowError("block kind is invalid")
+    raw_reason = reason.strip()
+    _enforce_json_bounds(
+        {"reason": raw_reason},
+        label="block reason",
+        max_bytes=MAX_COMPLETION_OUTPUT_BYTES,
+        max_depth=None,
+        max_items=None,
+    )
+    safe_reason = _redact(raw_reason)
+    if not isinstance(safe_reason, str):
+        raise WorkflowError("redacted block reason must remain a string")
+    _enforce_json_bounds(
+        {"reason": safe_reason},
+        label="persisted block reason",
+        max_bytes=MAX_COMPLETION_OUTPUT_BYTES,
+        max_depth=None,
+        max_items=None,
+    )
     task_id = task_id or os.environ.get("HERMES_KANBAN_TASK")
     if not task_id:
         raise WorkflowError("managed task_id is required")
@@ -3289,7 +3849,7 @@ def block_current_node(
         blocked = kb.block_task(
             conn,
             task_id,
-            reason=reason.strip(),
+            reason=safe_reason,
             kind=core_kind,
             expected_run_id=expected_run_id,
         )
@@ -3299,11 +3859,11 @@ def block_current_node(
             conn,
             workflow_id,
             "uc_node_blocked",
-            {**identity, "task_id": task_id, "kind": kind, "reason": reason.strip()},
+            {**identity, "task_id": task_id, "kind": kind, "reason": safe_reason},
         )
     finally:
         conn.close()
-    return status_workflow(workflow_id, board=board)
+    return reconcile(workflow_id, board=board)
 
 
 def _claim_digest(claim_lock: str) -> str:
@@ -3320,14 +3880,17 @@ def _read_worker_birth_marker(task_id: str, run_id: int) -> dict[str, Any]:
     attempt = f"{task_id}-{run_id}"
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", attempt):
         return {"verified": False, "reason": "unsafe worker attempt identity"}
-    template = Path(
-        os.environ.get("HERMES_GPT56_CODEX_HOME", get_hermes_home() / "codex-ultracode-home")
+    runs = Path(
+        os.environ.get(
+            "HERMES_GPT56_RUN_ROOT",
+            Path.home() / ".hermes/runtime/gpt56-ultracode/runs",
+        )
     ).expanduser()
     directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     descriptors: list[int] = []
     try:
-        runs_fd = os.open(template / "runs", directory_flags)
+        runs_fd = os.open(runs, directory_flags)
         descriptors.append(runs_fd)
         attempt_fd = os.open(attempt, directory_flags, dir_fd=runs_fd)
         descriptors.append(attempt_fd)
@@ -4024,15 +4587,864 @@ def control_workflow(
     return status_workflow(workflow_id, board=board)
 
 
+def _is_watch_command(args: dict[str, Any]) -> bool:
+    command = args.get("command")
+    if not isinstance(command, str):
+        return False
+
+    def backtick_end(text: str, start: int) -> int | None:
+        index = start
+        while index < len(text):
+            if text[index] == "\\":
+                index += 2
+            elif text[index] == "`":
+                return index
+            else:
+                index += 1
+        return None
+
+    def substitution_end(text: str, start: int) -> int | None:
+        quote: str | None = None
+        parentheses = 0
+        word_start = True
+        index = start
+        while index < len(text):
+            character = text[index]
+            if quote == "'":
+                if character == "'":
+                    quote = None
+                index += 1
+                continue
+            if character == "\\":
+                if index + 1 < len(text) and text[index + 1] == "\n":
+                    index += 2
+                    continue
+                word_start = False
+                index += 2
+                continue
+            if character == "'" and quote is None:
+                quote = "'"
+                word_start = False
+                index += 1
+                continue
+            if character == '"':
+                if quote is None:
+                    word_start = False
+                quote = None if quote == '"' else '"'
+                index += 1
+                continue
+            if character == "#" and quote is None and word_start:
+                newline = text.find("\n", index)
+                if newline < 0:
+                    return None
+                index = newline + 1
+                word_start = True
+                continue
+            if character == "`":
+                closing = backtick_end(text, index + 1)
+                if closing is None:
+                    return None
+                index = closing + 1
+                word_start = False
+                continue
+            if character == "$" and index + 1 < len(text) and text[index + 1] == "(":
+                closing = substitution_end(text, index + 2)
+                if closing is None:
+                    return None
+                index = closing + 1
+                word_start = False
+                continue
+            if quote is None:
+                if character == "(":
+                    parentheses += 1
+                    word_start = True
+                elif character == ")":
+                    if parentheses == 0:
+                        return index
+                    parentheses -= 1
+                    word_start = True
+                elif character.isspace() or character in ";&|<>":
+                    word_start = True
+                else:
+                    word_start = False
+            else:
+                word_start = False
+            index += 1
+        return None
+
+    def arithmetic_end(text: str, start: int) -> int | None:
+        depth = 0
+        quote: str | None = None
+        index = start
+        while index < len(text):
+            character = text[index]
+            if quote is not None:
+                if character == "\\" and quote == '"':
+                    index += 2
+                    continue
+                if character == quote:
+                    quote = None
+                index += 1
+                continue
+            if character == "\\":
+                index += 2
+                continue
+            if character in {"'", '"'}:
+                quote = character
+                index += 1
+                continue
+            if character == "`":
+                closing = backtick_end(text, index + 1)
+                if closing is None:
+                    return None
+                index = closing + 1
+                continue
+            if text.startswith("$(", index) and not text.startswith("$((", index):
+                closing = substitution_end(text, index + 2)
+                if closing is None:
+                    return None
+                index = closing + 1
+                continue
+            if character == "(":
+                depth += 1
+            elif character == ")":
+                if depth:
+                    depth -= 1
+                elif index + 1 < len(text) and text[index + 1] == ")":
+                    return index + 2
+            index += 1
+        return None
+
+    def balanced_expansion_end(text: str, start: int, opening: str, closing: str) -> int | None:
+        depth = 1
+        quote: str | None = None
+        index = start
+        while index < len(text):
+            character = text[index]
+            if quote is not None:
+                if character == "\\" and quote == '"':
+                    index += 2
+                    continue
+                if character == quote:
+                    quote = None
+                index += 1
+                continue
+            if character == "\\":
+                index += 2
+                continue
+            if character in {"'", '"'}:
+                quote = character
+                index += 1
+                continue
+            if character == "`":
+                nested = backtick_end(text, index + 1)
+                if nested is None:
+                    return None
+                index = nested + 1
+                continue
+            if text.startswith("$(", index):
+                nested = substitution_end(text, index + 2)
+                if nested is None:
+                    return None
+                index = nested + 1
+                continue
+            if character == opening:
+                depth += 1
+            elif character == closing:
+                depth -= 1
+                if depth == 0:
+                    return index + 1
+            index += 1
+        return None
+
+    def heredoc_specs(line: str) -> tuple[list[tuple[str, bool, bool]], bool]:
+        specs: list[tuple[str, bool, bool]] = []
+        unsupported = False
+        quote: str | None = None
+        word_start = True
+        index = 0
+        while index < len(line):
+            character = line[index]
+            if quote is not None:
+                if character == "\\" and quote == '"':
+                    index += 2
+                else:
+                    if character == quote:
+                        quote = None
+                    index += 1
+                word_start = False
+                continue
+            if character == "\\":
+                index += 2
+                word_start = False
+                continue
+            if character in {"'", '"'}:
+                quote = character
+                index += 1
+                word_start = False
+                continue
+            if character == "#" and word_start:
+                break
+            if line.startswith("${", index) or line.startswith("$[", index):
+                opening, closing = ("{", "}") if line.startswith("${", index) else ("[", "]")
+                expansion = balanced_expansion_end(line, index + 2, opening, closing)
+                if expansion is None:
+                    unsupported = True
+                    break
+                index = expansion
+                word_start = False
+                continue
+            if line.startswith("$((", index) or line.startswith("((", index):
+                opening = 3 if line.startswith("$((", index) else 2
+                closing = arithmetic_end(line, index + opening)
+                if closing is None:
+                    unsupported = True
+                    break
+                index = closing
+                word_start = False
+                continue
+            if line.startswith("<<", index) and not line.startswith("<<<", index):
+                cursor = index + 2
+                strip_tabs = cursor < len(line) and line[cursor] == "-"
+                if strip_tabs:
+                    cursor += 1
+                while cursor < len(line) and line[cursor] in " \t":
+                    cursor += 1
+                delimiter: list[str] = []
+                delimiter_quote: str | None = None
+                ansi_c_quote = False
+                quoted = False
+                while cursor < len(line):
+                    current = line[cursor]
+                    if delimiter_quote is not None:
+                        quoted = True
+                        if current == delimiter_quote:
+                            delimiter_quote = None
+                            ansi_c_quote = False
+                        elif current == "\\" and ansi_c_quote:
+                            unsupported = True
+                        elif current == "\\" and delimiter_quote == '"' and cursor + 1 < len(line):
+                            cursor += 1
+                            if line[cursor] in '$`"\\':
+                                delimiter.append(line[cursor])
+                            elif line[cursor] != "\n":
+                                delimiter.extend(("\\", line[cursor]))
+                        else:
+                            delimiter.append(current)
+                        cursor += 1
+                        continue
+                    if current == "$" and cursor + 1 < len(line) and line[cursor + 1] in {"'", '"'}:
+                        quoted = True
+                        cursor += 1
+                        delimiter_quote = line[cursor]
+                        ansi_c_quote = delimiter_quote == "'"
+                        cursor += 1
+                        continue
+                    if current in {"'", '"'}:
+                        quoted = True
+                        delimiter_quote = current
+                        cursor += 1
+                        continue
+                    if current == "\\" and cursor + 1 < len(line):
+                        quoted = True
+                        cursor += 1
+                        delimiter.append(line[cursor])
+                        cursor += 1
+                        continue
+                    if current.isspace() or current in ";&|<>()":
+                        break
+                    delimiter.append(current)
+                    cursor += 1
+                if delimiter:
+                    specs.append(("".join(delimiter), quoted, strip_tabs))
+                index = max(cursor, index + 2)
+                word_start = True
+                continue
+            word_start = character.isspace() or character in ";&|<>()"
+            index += 1
+        return specs, unsupported
+
+    def strip_heredocs(text: str) -> tuple[str, list[str], bool]:
+        lines = text.splitlines(keepends=True)
+        command_lines: list[str] = []
+        active_bodies: list[str] = []
+        index = 0
+        while index < len(lines):
+            line = lines[index]
+            command_lines.append(line)
+            specs, unsupported = heredoc_specs(line)
+            if unsupported:
+                return text, [], True
+            index += 1
+            for delimiter, quoted, strip_tabs in specs:
+                body: list[str] = []
+                while index < len(lines):
+                    candidate = lines[index].rstrip("\r\n")
+                    comparison = candidate.lstrip("\t") if strip_tabs else candidate
+                    if comparison == delimiter:
+                        index += 1
+                        break
+                    body.append(lines[index])
+                    index += 1
+                if not quoted:
+                    active_bodies.append("".join(body))
+        return "".join(command_lines), active_bodies, False
+
+    def heredoc_substitutions(text: str) -> list[str]:
+        nested: list[str] = []
+        index = 0
+        while index < len(text):
+            if text[index] == "\\" and index + 1 < len(text) and text[index + 1] in "\\$`":
+                index += 2
+                continue
+            if text[index] == "`":
+                closing = backtick_end(text, index + 1)
+                if closing is None:
+                    break
+                nested.append(text[index + 1 : closing].replace("\\\n", "").replace("\\`", "`"))
+                index = closing + 1
+                continue
+            if text.startswith("$((", index):
+                closing = arithmetic_end(text, index + 3)
+                if closing is None:
+                    break
+                nested.extend(heredoc_substitutions(text[index + 3 : closing - 2]))
+                index = closing
+                continue
+            if text[index : index + 2] == "$(":
+                closing = substitution_end(text, index + 2)
+                if closing is None:
+                    break
+                nested.append(text[index + 2 : closing])
+                index = closing + 1
+                continue
+            index += 1
+        return nested
+
+    command, active_heredocs, unsupported_heredoc = strip_heredocs(command)
+    if unsupported_heredoc:
+        return True
+    substitutions = [
+        nested
+        for body in active_heredocs
+        for nested in heredoc_substitutions(body)
+    ]
+    arithmetic_expressions: dict[str, str] = {}
+
+    def arithmetic_marker(expression: str) -> str:
+        marker = f"__uc_arithmetic_{len(arithmetic_expressions)}__"
+        arithmetic_expressions[marker] = expression
+        substitutions.extend(heredoc_substitutions(expression))
+        return marker
+
+    masked: list[str] = []
+    quote: str | None = None
+    word_start = True
+    index = 0
+    while index < len(command):
+        character = command[index]
+        if quote == "'":
+            masked.append(character)
+            if character == "'":
+                quote = None
+            index += 1
+            continue
+        if character == "\\":
+            if index + 1 < len(command) and command[index + 1] == "\n":
+                index += 2
+                continue
+            masked.append(command[index : index + 2])
+            word_start = False
+            index += 2
+            continue
+        if character == "'" and quote is None:
+            quote = "'"
+            masked.append(character)
+            word_start = False
+            index += 1
+            continue
+        if character == '"':
+            if quote is None:
+                word_start = False
+            quote = None if quote == '"' else '"'
+            masked.append(character)
+            index += 1
+            continue
+        if character == "#" and quote is None and word_start:
+            newline = command.find("\n", index)
+            if newline < 0:
+                break
+            masked.append("\n")
+            index = newline + 1
+            word_start = True
+            continue
+        if character == "`":
+            closing = backtick_end(command, index + 1)
+            if closing is None:
+                return False
+            substitutions.append(
+                command[index + 1 : closing].replace("\\\n", "").replace("\\`", "`")
+            )
+            masked.append("__uc_substitution__")
+            index = closing + 1
+            word_start = False
+            continue
+        if command.startswith("$((", index):
+            closing = arithmetic_end(command, index + 3)
+            if closing is None:
+                return True
+            masked.append(arithmetic_marker(command[index + 3 : closing - 2]))
+            index = closing
+            word_start = False
+            continue
+        if command.startswith("$[", index):
+            closing = balanced_expansion_end(command, index + 2, "[", "]")
+            if closing is None:
+                return True
+            masked.append(arithmetic_marker(command[index + 2 : closing - 1]))
+            index = closing
+            word_start = False
+            continue
+        if character == "$" and index + 1 < len(command) and command[index + 1] == "(":
+            closing = substitution_end(command, index + 2)
+            if closing is None:
+                return False
+            substitutions.append(command[index + 2 : closing])
+            masked.append("__uc_substitution__")
+            index = closing + 1
+            word_start = False
+            continue
+        if command.startswith("((", index):
+            closing = arithmetic_end(command, index + 2)
+            if closing is None:
+                return True
+            masked.append(arithmetic_marker(command[index + 2 : closing - 2]))
+            index = closing
+            word_start = False
+            continue
+        masked.append(character)
+        if quote is None and (character.isspace() or character in ";&|<>()"):
+            word_start = True
+        else:
+            word_start = False
+        index += 1
+
+    if any(_is_watch_command({"command": nested}) for nested in substitutions):
+        return True
+    command = "".join(masked)
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars="();&|<>\n")
+        lexer.whitespace = " \t\r"
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        words = list(lexer)
+    except ValueError:
+        return False
+
+    tokens: list[str] = []
+    for word in words:
+        if not word or not set(word) <= set("();&|<>\n"):
+            tokens.append(word)
+            continue
+        pending = ""
+        for character in word:
+            if character in "()\n":
+                if pending:
+                    tokens.append(pending)
+                    pending = ""
+                tokens.append(character)
+            else:
+                pending += character
+        if pending:
+            tokens.append(pending)
+
+    def command_segments(items: list[str]) -> list[list[str]]:
+        segments: list[list[str]] = []
+        current: list[str] = []
+        index = 0
+        while index < len(items):
+            word = items[index]
+            substitution = word == "$" and index + 1 < len(items) and items[index + 1] == "("
+            if substitution or word == "(":
+                opening = index + 1 if substitution else index
+                depth = 1
+                closing = opening + 1
+                while closing < len(items) and depth:
+                    if items[closing] == "(":
+                        depth += 1
+                    elif items[closing] == ")":
+                        depth -= 1
+                    closing += 1
+                if depth:
+                    current.extend(items[index:])
+                    break
+                inner = items[opening + 1 : closing - 1]
+                segments.extend(command_segments(inner))
+                if substitution:
+                    current.append("$()")
+                elif current:
+                    segments.append(current)
+                    current = []
+                index = closing
+                continue
+            if word == "\n" or (word and set(word) <= set(";&|")):
+                if current:
+                    segments.append(current)
+                    current = []
+            elif word == ")":
+                current = []
+            else:
+                current.append(word)
+            index += 1
+        if current:
+            segments.append(current)
+        return segments
+
+    segments = command_segments(tokens)
+    known_variables: dict[str, str] = {}
+    known_unset: set[str] = set()
+    variable_state_tainted = False
+
+    def expand_with(variables: dict[str, str], word: str) -> str:
+        def replace(match: re.Match[str]) -> str:
+            name = match.group(1) or match.group(2)
+            return variables.get(name, match.group(0))
+
+        return re.sub(r"\$([A-Za-z_][A-Za-z0-9_]*)|\$\{([A-Za-z_][A-Za-z0-9_]*)\}", replace, word)
+
+    def expand_known(word: str) -> str:
+        return expand_with(known_variables, word)
+
+    def arithmetic_without_substitutions(text: str) -> tuple[str, bool]:
+        inert: list[str] = []
+        cursor = 0
+        while cursor < len(text):
+            if text[cursor] == "\\" and cursor + 1 < len(text):
+                inert.append(text[cursor : cursor + 2])
+                cursor += 2
+                continue
+            if text[cursor] == "`":
+                closing = backtick_end(text, cursor + 1)
+                if closing is None:
+                    return "", False
+                inert.append("0")
+                cursor = closing + 1
+                continue
+            if text.startswith("$((", cursor):
+                closing = arithmetic_end(text, cursor + 3)
+                if closing is None:
+                    return "", False
+                nested, supported = arithmetic_without_substitutions(text[cursor + 3 : closing - 2])
+                if not supported:
+                    return "", False
+                inert.append(f"({nested})")
+                cursor = closing
+                continue
+            if text.startswith("$[", cursor):
+                closing = balanced_expansion_end(text, cursor + 2, "[", "]")
+                if closing is None:
+                    return "", False
+                nested, supported = arithmetic_without_substitutions(text[cursor + 2 : closing - 1])
+                if not supported:
+                    return "", False
+                inert.append(f"({nested})")
+                cursor = closing
+                continue
+            if text.startswith("$(", cursor):
+                closing = substitution_end(text, cursor + 2)
+                if closing is None:
+                    return "", False
+                inert.append("0")
+                cursor = closing + 1
+                continue
+            inert.append(text[cursor])
+            cursor += 1
+        return "".join(inert), True
+
+    def arithmetic_requires_guard(
+        expression: str,
+        variables: dict[str, str],
+        unset_variables: set[str],
+        state_tainted: bool,
+        nested_value: bool = False,
+        seen: set[str] | None = None,
+    ) -> bool:
+        if any(_is_watch_command({"command": nested}) for nested in heredoc_substitutions(expression)):
+            return True
+        inert, supported = arithmetic_without_substitutions(expression)
+        if not supported:
+            return True
+        inert = re.sub(r"\b[0-9]+#[0-9A-Za-z@_]+", "0", inert)
+        inert = re.sub(r"\b0[xX][0-9A-Fa-f]+", "0", inert)
+        visited = seen or set()
+        if len(visited) >= 64:
+            return True
+        names = set(re.findall(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*", inert))
+        for name in names:
+            if name in visited:
+                return True
+            if name in variables:
+                value = variables[name]
+            elif name in unset_variables:
+                continue
+            elif name in os.environ:
+                value = os.environ[name]
+            elif state_tainted:
+                return True
+            elif not nested_value:
+                return True
+            else:
+                continue
+            if arithmetic_requires_guard(
+                value,
+                variables,
+                unset_variables,
+                state_tainted,
+                True,
+                visited | {name},
+            ):
+                return True
+        return False
+
+    for segment in segments:
+        cleaned: list[str] = []
+        index = 0
+        while index < len(segment):
+            word = segment[index]
+            if "<" in word or ">" in word:
+                if set(word) <= set("<>&"):
+                    if cleaned and cleaned[-1].isdigit():
+                        cleaned.pop()
+                    index += 2
+                    continue
+            cleaned.append(word)
+            index += 1
+
+        arithmetic_variables = dict(known_variables)
+        arithmetic_unset = set(known_unset)
+        for word in cleaned:
+            for marker, expression in arithmetic_expressions.items():
+                if marker in word and arithmetic_requires_guard(
+                    expression,
+                    arithmetic_variables,
+                    arithmetic_unset,
+                    variable_state_tainted,
+                ):
+                    return True
+            assignment = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", word)
+            if assignment:
+                name, value = assignment.groups()
+                arithmetic_variables[name] = expand_with(arithmetic_variables, value)
+                arithmetic_unset.discard(name)
+
+        assignments = cleaned[1:] if cleaned[:1] in (["export"], ["readonly"]) else cleaned
+        if assignments and all(
+            re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", word) for word in assignments
+        ):
+            for assignment in assignments:
+                name, value = assignment.split("=", 1)
+                known_variables[name] = expand_known(value)
+                known_unset.discard(name)
+            continue
+
+        if cleaned[:1] == ["unset"]:
+            function_only = any("f" in word[1:] for word in cleaned[1:] if word.startswith("-"))
+            if not function_only:
+                for name in cleaned[1:]:
+                    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                        known_variables.pop(name, None)
+                        known_unset.add(name)
+            continue
+
+        expanded_cleaned: list[str] = []
+        for word in cleaned:
+            expanded = expand_known(word)
+            if expanded != word and known_variables.get("IFS", " \t\n"):
+                separators = re.escape(known_variables.get("IFS", " \t\n"))
+                expanded_cleaned.extend(
+                    field for field in re.split(f"[{separators}]+", expanded) if field
+                )
+            else:
+                expanded_cleaned.append(expanded)
+        cleaned = expanded_cleaned
+
+        index = 0
+        while index < len(cleaned) and cleaned[index] in {
+            "!", "{", "if", "then", "elif", "else", "while", "until", "do",
+        }:
+            index += 1
+        while index < len(cleaned) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", cleaned[index]):
+            index += 1
+        while index < len(cleaned):
+            executable_word = expand_known(cleaned[index])
+            executable = Path(executable_word).name
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", cleaned[index]):
+                index += 1
+                continue
+            if executable == "env":
+                index += 1
+                while index < len(cleaned):
+                    word = cleaned[index]
+                    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", word):
+                        index += 1
+                    elif word == "--":
+                        index += 1
+                        break
+                    elif word in {"-i", "--ignore-environment", "-0", "--null", "-v", "--debug"}:
+                        index += 1
+                    elif word in {"-u", "--unset", "-C", "--chdir", "--argv0"}:
+                        index += 2
+                    elif word.startswith(("--unset=", "--chdir=", "--argv0=", "-u", "-C")):
+                        index += 1
+                    else:
+                        break
+                continue
+            if executable == "command":
+                index += 1
+                while index < len(cleaned) and cleaned[index] in {"-p", "--"}:
+                    index += 1
+                continue
+            if executable == "builtin":
+                index += 1
+                continue
+            if executable in {"noglob", "nocorrect"}:
+                index += 1
+                continue
+            if executable == "exec":
+                index += 1
+                while index < len(cleaned):
+                    if cleaned[index] in {"-c", "-l"}:
+                        index += 1
+                    elif cleaned[index] == "-a":
+                        index += 2
+                    elif cleaned[index] == "--":
+                        index += 1
+                        break
+                    else:
+                        break
+                continue
+            if executable == "time":
+                index += 1
+                while index < len(cleaned) and cleaned[index] in {"-p", "--"}:
+                    index += 1
+                continue
+            if executable == "eval":
+                evaluated = " ".join(expand_known(word) for word in cleaned[index + 1 :])
+                if evaluated and _is_watch_command({"command": evaluated}):
+                    return True
+                known_variables.clear()
+                known_unset.clear()
+                variable_state_tainted = True
+                index = len(cleaned)
+                break
+            if executable_word == "." or executable == "source":
+                known_variables.clear()
+                known_unset.clear()
+                variable_state_tainted = True
+                index = len(cleaned)
+                break
+            if executable in {
+                "declare", "export", "getopts", "let", "local", "mapfile", "read",
+                "readarray", "readonly", "typeset", "unset",
+            } or (executable == "printf" and "-v" in cleaned[index + 1 :]):
+                known_variables.clear()
+                known_unset.clear()
+                variable_state_tainted = True
+                index = len(cleaned)
+                break
+            if executable in {"sh", "bash", "dash", "ksh", "zsh"}:
+                command_index = len(cleaned)
+                for option_index in range(index + 1, len(cleaned)):
+                    option = cleaned[option_index]
+                    if option == "-c" or (
+                        option.startswith("-")
+                        and not option.startswith("--")
+                        and "c" in option[1:]
+                    ):
+                        command_index = option_index + 1
+                        break
+                if command_index < len(cleaned) and _is_watch_command(
+                    {"command": expand_known(cleaned[command_index])}
+                ):
+                    return True
+                index = len(cleaned)
+                break
+            break
+
+        if index >= len(cleaned):
+            continue
+        executable_word = expand_known(cleaned[index])
+        if Path(executable_word).name != "hermes":
+            dynamic_executable = "$" in executable_word or "__uc_substitution__" in executable_word
+            if dynamic_executable:
+                return True
+            continue
+        position = index + 1
+        no_value_options = {
+            "-h", "--help", "--version", "-V", "--no-restore-cwd", "--worktree", "-w",
+            "--accept-hooks", "--yolo", "--pass-session-id", "--ignore-user-config",
+            "--ignore-rules", "--safe-mode", "--tui", "--cli", "--dev",
+        }
+        value_options = {
+            "-p", "--profile", "-z", "--oneshot", "--usage-file", "-m", "--model",
+            "--provider", "--reasoning", "-t", "--toolsets", "--resume", "-r",
+            "--continue", "-c", "--skills", "-s",
+        }
+        while position < len(cleaned):
+            word = expand_known(cleaned[position])
+            if word == "--":
+                position += 1
+                break
+            if word in no_value_options:
+                position += 1
+                continue
+            if word in value_options:
+                position += 2
+                continue
+            if word.startswith(tuple(f"{option}=" for option in value_options if option.startswith("--"))):
+                position += 1
+                continue
+            if len(word) > 2 and word[:2] in {"-p", "-z", "-m", "-t", "-r", "-c", "-s"}:
+                position += 1
+                continue
+            break
+        subcommand = [expand_known(word) for word in cleaned[position : position + 2]]
+        dynamic = ["$" in word or "__uc_substitution__" in word for word in subcommand]
+        if subcommand and dynamic[0]:
+            return True
+        if len(subcommand) == 2 and subcommand[0] == "ultracode" and (
+            subcommand[1] == "watch" or dynamic[1]
+        ):
+            return True
+    return False
+
+
 def pre_tool_call(
     *,
     tool_name: str = "",
     args: Any = None,
     task_id: str = "",
     board: str | None = None,
+    session_id: str = "",
     **_: Any,
 ) -> dict[str, str] | None:
     """Keep managed workers inside the runtime-owned lifecycle."""
+    args = args if isinstance(args, dict) else {}
+    if tool_name == "terminal" and _is_watch_command(args):
+        if args.get("background") is not True or args.get("notify_on_complete") is not True:
+            return {
+                "action": "block",
+                "message": (
+                    "Ultracode watch must run once with background=true and "
+                    "notify_on_complete=true; then return to the user."
+                ),
+            }
+    if tool_name == "process" and args.get("session_id") in _WATCHER_PROCESSES:
+        if args.get("action") in {"wait", "poll", "log"}:
+            return {
+                "action": "block",
+                "message": "Ultracode watcher is notification-owned; do not wait, poll, or read its log.",
+            }
     task_id = task_id or os.environ.get("HERMES_KANBAN_TASK", "")
     if not task_id:
         return None
@@ -4062,7 +5474,6 @@ def pre_tool_call(
         return {"action": "block", "message": "Ultracode attempt lifecycle marker conflicts"}
     os.environ[LIFECYCLE_MARKER_ENV] = lifecycle_marker
 
-    args = args if isinstance(args, dict) else {}
     execution = packet.get("execution", {}) if isinstance(packet, dict) else {}
     allowed_tools = execution.get("allowed_tools", [])
     if tool_name in FORBIDDEN_LEAF_TOOLS:
@@ -4133,14 +5544,38 @@ def post_tool_call(
     *,
     tool_name: str = "",
     args: Any = None,
+    result: Any = None,
     task_id: str = "",
     board: str | None = None,
+    session_id: str = "",
     **_: Any,
 ) -> dict[str, Any] | None:
     """Reconcile explicit core completion after its durable transaction closes."""
+    args = args if isinstance(args, dict) else {}
+    if tool_name == "terminal" and _is_watch_command(args):
+        try:
+            payload = json.loads(result) if isinstance(result, str) else result
+        except json.JSONDecodeError:
+            payload = None
+        process_id = payload.get("session_id") if isinstance(payload, dict) else None
+        if isinstance(process_id, str) and process_id:
+            _WATCHER_PROCESSES[process_id] = session_id
+        return None
+    if tool_name == "process" and args.get("action") == "kill":
+        process_id = args.get("session_id")
+        try:
+            payload = json.loads(result) if isinstance(result, str) else result
+        except json.JSONDecodeError:
+            payload = None
+        if (
+            isinstance(process_id, str)
+            and isinstance(payload, dict)
+            and payload.get("status") in {"killed", "already_exited"}
+        ):
+            _WATCHER_PROCESSES.pop(process_id, None)
+        return None
     if tool_name != "kanban_complete":
         return None
-    args = args if isinstance(args, dict) else {}
     completed_task = args.get("task_id") or task_id
     if not isinstance(completed_task, str) or not completed_task:
         return None

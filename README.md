@@ -1,4 +1,4 @@
-# GPT-5.6 Ultracode
+# GPT-5.6 Ultracode v2.4.0
 
 Private beta of a finite, profile-bound dynamic workflow controller for [Hermes Agent](https://github.com/NousResearch/hermes-agent). Main generates a fresh task-sized graph for each request; the plugin validates and lowers that graph onto Hermes Kanban instead of choosing a canned worker pool or adding another process scheduler.
 
@@ -27,26 +27,33 @@ done
 
 Start a fresh Hermes session after enabling it. The plugin registers the bundled skill so requests such as `gpt56-ultracode로 이 작업 해줘` can make Main compute the execution surface and topology from the current task.
 
-The optional `desktop/plugin.js` installs under `$HERMES_HOME/desktop-plugins/gpt56-ultracode-runtime/plugin.js`; `after-install.md` contains the profile-aware copy command. It remains off until enabled in Desktop Settings → Plugins.
+The `desktop/plugin.js` run pane installs under `$HERMES_HOME/desktop-plugins/gpt56-ultracode-runtime/plugin.js`; `after-install.md` contains the profile-aware copy command. It is enabled on first discovery while respecting an existing user-disabled preference.
+
+The installer replaces only a recognized legacy compatibility wrapper under the Hermes bin directory with a symlink to the packaged wrapper. An unrelated executable at that path fails closed.
 
 The plugin registers `/ultracode` and the spelling-preserved `/gpt56-dynamyicworkflow` alias.
-`hermes ultracode watch <workflow_id> --board <board>` emits one compact terminal/attention notification for a background run; a bounded watcher deadline is attention that callers reconcile and re-arm. Pair it with the terminal tool's completion notification instead of polling from the conversation.
+`start` returns one guarded background watcher handoff. Run it once with the terminal tool's completion notification; nesting-aware shell parsing blocks shell/env/global-option/reserved-prefix/brace-group, zsh precommand modifiers, `eval`, shell `-c`, deterministic variable construction, tracked `unset`/`eval`/`source` and variable-mutating builtin state changes, active-`IFS` field splitting, and active substitutions (including expandable heredocs) in executable/subcommand positions plus manual wait/poll/log without treating echoed text, literal heredoc bodies, or another fixed subcommand's arguments as a watcher. ANSI-C/localized heredoc quote removal is recognized, arithmetic/parameter expansions are not mistaken for heredocs or executable command substitutions, and arithmetic recursively follows same-command variable values to their actual nested substitutions; unresolved shell-state indirection and unsupported ANSI-C delimiter escapes fail closed. Closing a watcher view or a failed kill does not release notification ownership. A committed root completion without its effective terminal event remains `RUNNING + reconcile_needed` until the watcher or the every-turn pre-LLM recovery sweep restores the event across all discovered boards after independently proving every logical node accepted; malformed workflows and broken boards are isolated so later recovery candidates still run, and a user-controlled root summary is never completion evidence. Its bounded terminal notification carries compact identity/verdict/digest metadata and a selective status reference that returns only the durable workflow `return` value when fetched once.
 
 ## Execution policy
 
 - Main partitions the current request by real dependencies and write conflicts, then calculates `max_active` from the widest ready wave; the runtime only enforces the 16-concurrent/1,000-total ceilings.
 - The official-compatible default size guideline is `medium` (aim below 15 agents), not a fixed allocation. Two independent units create two workers; twelve create twelve.
 - Small deterministic work may stay in Main, short bounded reasoning may use normal delegation, and durable dependency/fan-in work uses `ultracode_workflow`.
-- Every multi-agent graph finishes through one generated synthesis node; intermediate worker output stays in durable state.
+- Every non-trivial graph declares one terminal `return`; use a synthesis agent only when semantic aggregation is required. Intermediate worker output stays in durable state and moves through explicit `${nodes.*.outputs.*}` references.
+- Synthesis templates must consume every physical parent: each map/pipeline stage-zero synthesis must use `${item}` for its concrete mapped value, reference every other unconditional direct parent, and subsequent pipeline/loop stages use `${previous}`.
+- Map/pipeline aggregates expose `results` plus a fail-closed semantic `verdict`; every completed pipeline stage is considered even before a continued failure, and any non-pass child remains non-pass at the terminal result. Continue-policy archive and failure evidence commit atomically, while legacy archived rows missing evidence are repaired idempotently.
+- Completion outputs retain the 64 KiB/depth-20/item-count bounds before and after redaction; verdict and summary are also raw-bounded then redacted before digesting or persistence, while summary plus metadata, the raw/semantic digest envelopes, and persisted metadata are each capped at 64 KiB. Block reasons are likewise raw-bounded, redacted, re-bounded, and only the normalized form is persisted. Dynamic aggregate output is bounded to 256 KiB before durable persistence.
 - Parallel write nodes use isolated worktrees. Start probes Git admin write capability before creating the workflow root, and parallel dynamic writers cannot share one `dir` workspace.
 - Named skills are checked with each target profile's native resolver before any cards are created; Main omits unverified skills and keeps packets self-contained.
 - Write nodes are never retried automatically.
 - Managed leaves cannot create nested work, delegate, or schedule recursive jobs.
-- Stale completions are rejected by workflow, run, input, revision, and digest fences.
+- Stale completions are rejected by workflow, run, input, revision, and digest fences. Persisted v2.3 dynamic events reconstruct missing verdicts from durable child/failure-event evidence, and only their exact legacy input binding bypasses the v2.4 failed-task identity field.
 
 ## Security, privacy, and cost
 
-The plugin is opt-in and registers lifecycle plus pre/post tool hooks. Review the source before enabling third-party code. It contains no credentials, telemetry, broker integration, or network client. Model/API cost comes from the worker profiles you configure; `max` and `xhigh` reasoning can increase latency and token use.
+The plugin is opt-in and registers lifecycle plus pre/post tool hooks. Review the source before enabling third-party code. It contains no credentials, external telemetry, broker integration, or network client. Managed Codex leaves record exact local rollout token totals before completion; `max` and `xhigh` reasoning can increase latency and token use.
+
+Private per-run Codex homes live outside the plugin package at `~/.hermes/runtime/gpt56-ultracode/runs` and are removed after worker exit. `HERMES_GPT56_RUN_ROOT` can override that shared Main/worker path.
 
 Existing Hermes approval boundaries still apply to external writes, deploys, destructive operations, money, secrets, and LIVE systems.
 

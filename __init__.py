@@ -33,6 +33,7 @@ post_tool_call = _runtime.post_tool_call
 preview_workflow = _runtime.preview_workflow
 reconcile = _runtime.reconcile
 reconcile_all = _runtime.reconcile_all
+reconcile_all_boards = _runtime.reconcile_all_boards
 record_api_usage = _runtime.record_api_usage
 record_session_usage = _runtime.record_session_usage
 save_workflow = _runtime.save_workflow
@@ -40,6 +41,8 @@ start_workflow = _runtime.start_workflow
 status_workflow = _runtime.status_workflow
 workflow_events = _runtime.workflow_events
 wait_for_workflow = _runtime.wait_for_workflow
+watch_handoff = _runtime.watch_handoff
+TERMINAL_RETURN_PATH = _runtime.TERMINAL_RETURN_PATH
 
 
 CONDITION_SCHEMA = {
@@ -199,6 +202,15 @@ WORKFLOW_SPEC_SCHEMA = {
             "required": ["max_physical_nodes", "max_active", "max_elapsed_seconds"],
             "additionalProperties": False,
         },
+        "return": {
+            "type": "object",
+            "properties": {
+                "node": {"type": "string"},
+                "field": {"type": "string"},
+            },
+            "required": ["node", "field"],
+            "additionalProperties": False,
+        },
         "nodes": {
             "type": "array",
             "items": {"oneOf": [_agent_spec(task=True), LOOP_SPEC, MAP_SPEC, PIPELINE_SPEC]},
@@ -232,6 +244,7 @@ WORKFLOW_SCHEMA = {
             "approval_scope": {"type": "string"},
             "reason": {"type": "string"},
             "board": {"type": "string"},
+            "path": {"type": "string", "enum": [TERMINAL_RETURN_PATH]},
             "after_event_id": {"type": "integer", "minimum": 0},
             "limit": {"type": "integer", "minimum": 1, "maximum": 500},
         },
@@ -309,10 +322,20 @@ def workflow_handler(args: dict[str, Any], **_: Any) -> str:
             result = health(board=board)
         elif action == "status":
             result = status_workflow(_required(args, "workflow_id"), board=board)
+            path = args.get("path")
+            if path is not None:
+                if path != TERMINAL_RETURN_PATH:
+                    raise WorkflowError(f"unsupported status path: {path}")
+                terminal_result = result.get("terminal_result")
+                if not isinstance(terminal_result, dict) or "return_value" not in terminal_result:
+                    raise WorkflowError("workflow terminal return value is unavailable")
+                result = {
+                    "workflow_id": result["workflow_id"],
+                    "path": path,
+                    "value": terminal_result["return_value"],
+                }
         elif action == "watch":
-            result = {"argv": ["hermes", "ultracode", "watch", _required(args, "workflow_id")]}
-            if board:
-                result["argv"].extend(["--board", board])
+            result = watch_handoff(_required(args, "workflow_id"), board=board)
         elif action == "reconcile":
             workflow_id = args.get("workflow_id")
             result = reconcile(workflow_id, board=board) if workflow_id else reconcile_all(board=board)
@@ -433,10 +456,22 @@ def _configure_worker_runtime() -> None:
         if real_codex and Path(real_codex).resolve() != wrapper.resolve():
             os.environ["HERMES_GPT56_REAL_CODEX"] = real_codex
     os.environ.setdefault("HERMES_GPT56_CODEX_HOME", str(template))
+    os.environ.setdefault(
+        "HERMES_GPT56_RUN_ROOT",
+        str(Path.home() / ".hermes/runtime/gpt56-ultracode/runs"),
+    )
     path = os.environ.get("PATH", "")
-    entries = path.split(os.pathsep) if path else []
-    if str(wrapper_dir) not in entries:
-        os.environ["PATH"] = os.pathsep.join([str(wrapper_dir), *entries])
+    entries = [
+        entry
+        for entry in (path.split(os.pathsep) if path else [])
+        if entry != str(wrapper_dir)
+    ]
+    os.environ["PATH"] = os.pathsep.join([str(wrapper_dir), *entries])
+
+
+def _pre_llm_call(**kwargs: Any) -> dict[str, Any] | str | None:
+    reconcile_all_boards()
+    return leaf_context(**kwargs)
 
 
 def register(ctx) -> None:
@@ -471,7 +506,7 @@ def register(ctx) -> None:
         )
     ctx.register_hook("pre_tool_call", pre_tool_call)
     ctx.register_hook("post_tool_call", post_tool_call)
-    ctx.register_hook("pre_llm_call", leaf_context)
+    ctx.register_hook("pre_llm_call", _pre_llm_call)
     ctx.register_hook("post_api_request", record_api_usage)
     ctx.register_hook("post_llm_call", enforce_token_budget)
     ctx.register_hook("on_session_end", record_session_usage)

@@ -34,6 +34,18 @@ def _owned_unlink(path: Path, target: Path) -> bool:
     return True
 
 
+def _replace_managed_wrapper(path: Path, target: Path) -> None:
+    if path.is_file() and not path.is_symlink():
+        text = path.read_text(errors="ignore")
+        if "gpt56-codex:" not in text or "HERMES_GPT56_CODEX_HOME" not in text:
+            raise RuntimeError(f"refusing to replace unmanaged wrapper: {path}")
+        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        temporary.symlink_to(target)
+        os.replace(temporary, path)
+        return
+    _replace_symlink(path, target)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--profiles", default=DEFAULT_PROFILES)
@@ -48,6 +60,8 @@ def main() -> int:
         os.environ.get("HERMES_GPT56_AUTH_SOURCE") or Path.home() / ".codex" / "auth.json"
     ).expanduser()
     auth_link = template / "auth.json"
+    wrapper_source = plugin_root / "runtime-assets/bin/gpt56-codex/codex"
+    wrapper_link = default_home / "bin/gpt56-codex/codex"
     profiles = [value.strip() for value in args.profiles.split(",") if value.strip()]
     if not profiles or any(PROFILE_RE.fullmatch(value) is None for value in profiles):
         raise RuntimeError("profile names must contain only letters, digits, dot, underscore, or dash")
@@ -56,6 +70,8 @@ def main() -> int:
     if args.remove:
         if _owned_unlink(auth_link, auth_source):
             changed.append(str(auth_link))
+        if _owned_unlink(wrapper_link, wrapper_source):
+            changed.append(str(wrapper_link))
         for profile in profiles:
             link = profiles_root / profile / "plugins" / PLUGIN_NAME
             if _owned_unlink(link, plugin_root):
@@ -69,6 +85,8 @@ def main() -> int:
         raise RuntimeError("source-contained worker template is incomplete")
     _replace_symlink(auth_link, auth_source)
     changed.append(str(auth_link))
+    _replace_managed_wrapper(wrapper_link, wrapper_source)
+    changed.append(str(wrapper_link))
     for profile in profiles:
         profile_home = profiles_root / profile
         if not (profile_home / "config.yaml").is_file():

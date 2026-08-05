@@ -52,7 +52,7 @@ plugin.register({
   register: value => registrations.push(value)
 })
 assert.equal(plugin.id, 'gpt56-ultracode-runtime')
-assert.equal(plugin.defaultEnabled, false)
+assert.equal(plugin.defaultEnabled, true)
 assert.deepEqual(registrations.map(item => item.id), ['runs', 'status'])
 assert.ok(module.namespace.Detail({ workflowId: status.workflow_id }))
 await Promise.all(queryPromises)

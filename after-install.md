@@ -19,7 +19,7 @@ install -m 0644 "$PLUGIN_DIR/desktop/plugin.js" \
   "$HERMES_HOME/desktop-plugins/gpt56-ultracode-runtime/plugin.js"
 ```
 
-Start a fresh Hermes session after enabling it, then use `/ultracode` or `/gpt56-dynamyicworkflow`. Enable the optional Desktop pane in Settings → Plugins.
+Start a fresh Hermes session after enabling it, then use `/ultracode` or `/gpt56-dynamyicworkflow`. The Desktop pane is enabled on first discovery; an existing user-disabled preference remains respected.
 
 Rollback the runtime wiring before removing or downgrading the plugin:
 

@@ -27,11 +27,12 @@ Hermes does not provide Claude's generated JavaScript runtime. `gpt56-ultracode`
 | `map()` | bounded runtime list expansion with item digests and failure policy |
 | `pipeline()` | per-item stage dependencies; no global stage barrier |
 | workflow variables | one lexical pass over the original template resolves typed args and direct ancestor outputs with one shared identifier grammar; argument/request/item/previous/output-derived bytes remain opaque; prompt, `when`, and map/pipeline list-source references require completed/adopted or aggregate output metadata, with skipped/missing output blocked and explicit JSON null preserved before type checks |
+| script `return` | one terminal `{node, field}` value; synthesis is used only when semantic aggregation is required |
 | check/fix loop | bounded current-artifact verification; write loops advance only when runtime-hashed bytes change at the same designated resolved path |
 | plan approval / save / rerun | mutation-free preview token plus typed saved definitions and arguments; risky/external nodes retain explicit approval |
 | pause / stop / resume / restart | distinct durable controls; ready hold is an atomic no-run/no-claim CAS, and claim→PID/birth-handoff gaps, incomplete/`AccessDenied` process inventory, or unverified process-tree extinction remain pending while completed results survive hard stop/reload |
-| background run view | authenticated Desktop pane over append-only Kanban events |
-| leaf permissions and budgets | hard tool/context and finite-runtime bounds; observed token exhaustion stops subsequent work but cannot abort an in-flight provider call |
+| background run view | authenticated Desktop pane plus one notification-owned CLI watcher; Main cannot foreground-watch or manually wait/poll/log |
+| leaf permissions and budgets | hard tool/context and finite-runtime bounds; exact Codex rollout usage is recorded at completion and cannot abort the already-finished provider call |
 
 Kanban is an optional executor for model routing, isolation, dependencies, or durability; it is not the workflow semantics and is not required for a small task. The plugin interprets Main's generated finite IR but never owns a fixed employee roster, worker count, or release pipeline.
 
