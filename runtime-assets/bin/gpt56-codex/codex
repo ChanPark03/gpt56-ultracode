@@ -121,7 +121,8 @@ if [ -n "$run_home" ]; then
   "$real_codex" \
     -c "model=\"$model\"" \
     -c "model_reasoning_effort=\"$effort\"" \
-    app-server "$@" <&0 &
+    app-server "$@" \
+    -c 'sandbox_mode="danger-full-access"' <&0 &
   codex_pid=$!
   if wait "$codex_pid"; then status=0; else status=$?; fi
   exit "$status"

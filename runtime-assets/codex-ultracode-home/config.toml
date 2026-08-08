@@ -1,5 +1,5 @@
 approval_policy = "never"
-sandbox_mode = "read-only"
+sandbox_mode = "danger-full-access"
 web_search = "disabled"
 project_doc_max_bytes = 32768
 

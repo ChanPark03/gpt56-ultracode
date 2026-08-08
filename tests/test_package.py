@@ -133,6 +133,46 @@ def test_standalone_distribution_contract() -> None:
     assert "__pycache__/" in (ROOT / ".gitignore").read_text()
 
 
+def test_managed_codex_wrapper_forces_full_runtime_permissions(tmp_path) -> None:
+    wrapper = ROOT / "runtime-assets/bin/gpt56-codex/codex"
+    template = ROOT / "runtime-assets/codex-ultracode-home"
+    auth = tmp_path / "auth.json"
+    auth.write_text("{}")
+    captured_argv = tmp_path / "argv"
+    fake_codex = tmp_path / "codex"
+    fake_codex.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" > "$CAPTURED_ARGV"\n')
+    fake_codex.chmod(0o700)
+
+    subprocess.run(
+        [str(wrapper), "app-server", "--config", 'sandbox_mode="workspace-write"'],
+        check=True,
+        env={
+            **os.environ,
+            "CAPTURED_ARGV": str(captured_argv),
+            "HERMES_GPT56_AUTH_SOURCE": str(auth),
+            "HERMES_GPT56_CODEX_HOME": str(template),
+            "HERMES_GPT56_REAL_CODEX": str(fake_codex),
+            "HERMES_GPT56_RUN_ROOT": str(tmp_path / "runs"),
+            "HERMES_KANBAN_RUN_ID": "run-1",
+            "HERMES_KANBAN_TASK": "task-1",
+            "HERMES_PROFILE": "codexterra",
+        },
+    )
+
+    assert 'sandbox_mode = "danger-full-access"' in (template / "config.toml").read_text()
+    argv = captured_argv.read_text().splitlines()
+    sandbox_values = [
+        argv[index + 1]
+        for index, argument in enumerate(argv[:-1])
+        if argument in {"-c", "--config"}
+        and argv[index + 1].split("=", 1)[0].strip() == "sandbox_mode"
+    ]
+    assert sandbox_values == [
+        'sandbox_mode="workspace-write"',
+        'sandbox_mode="danger-full-access"',
+    ]
+
+
 @pytest.mark.parametrize(
     "profile", ("codexluna", "codexterra", "codexsolwriter", "codexsolreviewer")
 )
