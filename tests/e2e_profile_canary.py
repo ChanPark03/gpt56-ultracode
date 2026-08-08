@@ -8,7 +8,6 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -22,6 +21,7 @@ USER_HOME = Path.home()
 HERMES_HOME = Path(os.environ.get("HERMES_GPT56_TEST_HOME") or USER_HOME / ".hermes")
 HERMES_REPO = Path(os.environ.get("HERMES_GPT56_CORE") or HERMES_HOME / "hermes-agent")
 PLUGIN_NAME = "gpt56-ultracode-runtime"
+SOURCE_PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_ROOT = HERMES_HOME / "plugins" / PLUGIN_NAME
 SKILL_ROOT = HERMES_HOME / "skills/autonomous-ai-agents/gpt56-ultracode"
 WORKER_CODEX_HOME = PLUGIN_ROOT / "runtime-assets/codex-ultracode-home"
@@ -140,8 +140,6 @@ def quiesce_workers(
     worker_pids: list[int],
     root: Path,
     natural_wait: int = 30,
-    *,
-    intervene: bool = True,
 ) -> dict:
     def remaining() -> list[int]:
         return sorted({pid for pid in worker_pids if pid_alive(pid)} | set(runtime_pids(root)))
@@ -150,24 +148,7 @@ def quiesce_workers(
         if not remaining():
             return {"remaining": [], "signaled": []}
         time.sleep(1)
-    before_signal = remaining()
-    if not intervene:
-        return {"remaining": before_signal, "signaled": []}
-    for pid in before_signal:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
-    for _ in range(30):
-        if not remaining():
-            return {"remaining": [], "signaled": before_signal}
-        time.sleep(1)
-    for pid in remaining():
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-    return {"remaining": remaining(), "signaled": before_signal}
+    return {"remaining": remaining(), "signaled": []}
 
 
 def process_tree_snapshot(root_pid: int) -> list[dict]:
@@ -210,7 +191,7 @@ def wait_snapshot_extinct(snapshot: list[dict], timeout: int = 15) -> list[int]:
 def capture_spawned(kb, tick, spawned: list[dict]) -> None:
     for task_id, profile, workspace in tick.spawned:
         evidence = {"task_id": task_id, "profile": profile, "workspace": workspace}
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             conn = kb.connect()
             try:
@@ -296,7 +277,16 @@ def capture_spawned(kb, tick, spawned: list[dict]) -> None:
         spawned.append(evidence)
 
 
-def drive_workflow(kb, controller, workflow_id: str, spawned: list[dict], *, max_spawn: int) -> dict:
+def drive_workflow(
+    kb,
+    controller,
+    workflow_id: str,
+    spawned: list[dict],
+    *,
+    max_spawn: int,
+    reconcile: bool = True,
+    concurrency: dict | None = None,
+) -> dict:
     deadline = time.monotonic() + 900
     status = controller(action="status", workflow_id=workflow_id)
     while time.monotonic() < deadline:
@@ -309,11 +299,14 @@ def drive_workflow(kb, controller, workflow_id: str, spawned: list[dict], *, max
                 max_in_progress_per_profile=1,
                 stale_timeout_seconds=300,
             )
+            if concurrency is not None:
+                running = sum(row["status"] == "running" for row in managed_rows(kb, workflow_id))
+                concurrency["peak_running"] = max(concurrency.get("peak_running", 0), running)
             capture_spawned(kb, tick, spawned)
         finally:
             conn.close()
 
-        status = controller(action="reconcile", workflow_id=workflow_id)
+        status = controller(action="reconcile" if reconcile else "status", workflow_id=workflow_id)
         if status.get("status") in TERMINAL:
             return status
         time.sleep(3)
@@ -331,7 +324,7 @@ def start_workflow(controller, spec: dict) -> dict:
 
 
 def main() -> int:
-    plugin_root = PLUGIN_ROOT
+    plugin_root = SOURCE_PLUGIN_ROOT
     candidate_paths = [
         plugin_root / "runtime.py",
         plugin_root / "worker_cli.py",
@@ -381,7 +374,22 @@ def main() -> int:
     manager.discover_and_load(force=True)
     plugin = manager._plugins.get(PLUGIN_NAME)
     assert plugin and plugin.enabled and plugin.error is None and plugin.module
-    assert set(plugin.tools_registered) == {"ultracode_workflow", "ultracode_node"}
+    loaded_plugin_file = plugin.module.__file__
+    assert loaded_plugin_file and Path(loaded_plugin_file).resolve().parent == plugin_root.resolve()
+    assert set(plugin.tools_registered) == {"ultracode_workflow"}
+    original_hermes_home = os.environ.get("HERMES_HOME")
+    try:
+        os.environ["HERMES_HOME"] = str(HERMES_HOME / "profiles/codexluna")
+        worker_manager = PluginManager()
+        worker_manager.discover_and_load(force=True)
+    finally:
+        if original_hermes_home is None:
+            os.environ.pop("HERMES_HOME", None)
+        else:
+            os.environ["HERMES_HOME"] = original_hermes_home
+    worker_plugin = worker_manager._plugins.get(PLUGIN_NAME)
+    assert worker_plugin and worker_plugin.enabled and worker_plugin.error is None
+    assert set(worker_plugin.tools_registered) == {"ultracode_node"}
     assert set(plugin.commands_registered) == {"ultracode", "gpt56-dynamyicworkflow"}
     assert set(plugin.hooks_registered) == {
         "pre_tool_call",
@@ -390,7 +398,6 @@ def main() -> int:
         "post_api_request",
         "post_llm_call",
         "on_session_end",
-        "kanban_task_claimed",
         "kanban_task_completed",
         "kanban_task_blocked",
     }
@@ -414,6 +421,7 @@ def main() -> int:
             "max_active": 2,
             "max_elapsed_seconds": 900,
         },
+        "return": {"node": "fanin", "field": "summary"},
         "nodes": [
             {
                 "id": "luna",
@@ -467,8 +475,11 @@ def main() -> int:
     pipeline_workflow_id = ""
     cancel_workflow_id = ""
     spawned: list[dict] = []
+    concurrency: dict[str, int] = {"peak_running": 0}
     stop_tree: list[dict] = []
     stop_tree_survivors: list[int] = []
+    restart_tree: list[dict] = []
+    restart_tree_survivors: list[int] = []
     cancel_tree: list[dict] = []
     cancel_tree_survivors: list[int] = []
     try:
@@ -491,13 +502,41 @@ def main() -> int:
         assert pause_resume_same_task_ids
         assert {row["status"] for row in managed_rows(kb, workflow_id)} == {"ready"}
 
+        watcher = subprocess.Popen(
+            [
+                *resumed["background_handoff"]["argv"],
+                "--interval-seconds",
+                "0.1",
+                "--timeout-seconds",
+                "900",
+            ],
+            env=dict(os.environ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
         for command in ("ultracode", "gpt56-dynamyicworkflow"):
             raw = manager._plugin_commands[command]["handler"](f"status {workflow_id}")
             assert json.loads(raw)["workflow_id"] == workflow_id
 
-        status = drive_workflow(kb, controller, workflow_id, spawned, max_spawn=2)
+        status = drive_workflow(
+            kb,
+            controller,
+            workflow_id,
+            spawned,
+            max_spawn=2,
+            reconcile=False,
+            concurrency=concurrency,
+        )
         terminal_status = status.get("status")
         assert terminal_status == "DONE", status
+        watcher_stdout, watcher_stderr = watcher.communicate(timeout=30)
+        assert watcher.returncode == 0, watcher_stderr
+        watcher_notification = json.loads(watcher_stdout)
+        assert watcher_notification["status"] == "DONE", watcher_notification
+        assert watcher_notification["result_ref"]["path"] == "terminal_result.return_value"
+        assert status["terminal_result"]["return_value"] == "luna+terra"
 
         # A fresh interpreter proves durable, idempotent recovery rather than in-memory success.
         recovery_code = (
@@ -533,7 +572,7 @@ def main() -> int:
             "schema": "hermes.ultracode/v1",
             "name": "profile-bound-stop-restart-canary",
             "request": "Prove completed output preservation and one interrupted-leaf restart after process reload.",
-            "budget": {"max_physical_nodes": 2, "max_active": 1, "max_elapsed_seconds": 900},
+            "budget": {"max_physical_nodes": 4, "max_active": 1, "max_elapsed_seconds": 900},
             "nodes": [
                 {
                     "id": "checkpoint",
@@ -556,9 +595,12 @@ def main() -> int:
                     "profile": "codexterra",
                     "mode": "write",
                     "prompt": (
-                        "Use terminal once: if .ultracode-restart-marker does not exist, create it and sleep 120; "
-                        "otherwise do not sleep. Then complete exactly once with summary='restart complete' and "
-                        "ultracode_submission={'verdict':'pass','outputs':{'state':'restarted'},'artifacts':[]}. "
+                        "Use terminal once: read integer N from .ultracode-restart-marker (0 if absent), write N+1 "
+                        "back, and sleep 120 when N+1 is below 3; otherwise do not sleep. After the sleep, in that "
+                        f"same terminal call run python \"{plugin_root / 'worker_cli.py'}\" complete --payload "
+                        "'{\"verdict\":\"pass\",\"summary\":\"restart complete\","
+                        "\"outputs\":{\"state\":\"restarted\"},\"artifacts\":[]}'. "
+                        "Do not use final-response JSON as the completion path. "
                         "Do no other filesystem, network, git, or external writes."
                     ),
                     "skills": [],
@@ -593,7 +635,12 @@ def main() -> int:
                 conn.close()
             controller(action="reconcile", workflow_id=stop_workflow_id)
             stop_rows = managed_rows(kb, stop_workflow_id)
-            if len(stop_rows) == 2 and stop_rows[1]["status"] == "running" and marker.exists():
+            if (
+                len(stop_rows) == 2
+                and stop_rows[1]["status"] == "running"
+                and marker.exists()
+                and marker.read_text().strip() == "1"
+            ):
                 interrupted_pid = int(stop_rows[1]["worker_pid"])
                 break
             time.sleep(2)
@@ -629,11 +676,58 @@ def main() -> int:
         )
         assert reloaded_stop["status"] == "STOPPED"
         assert reloaded_stop["results"]["checkpoint"]["output_digest"] == checkpoint_before
-        restarted = controller(action="restart", workflow_id=stop_workflow_id, reason="e2e restart")
-        assert restarted["status"] == "RUNNING", restarted
-        restart_ids = [row["id"] for row in managed_rows(kb, stop_workflow_id)]
-        restart_same_task_ids = restart_ids == [row["id"] for row in stop_rows]
-        assert restart_same_task_ids
+        resumed = controller(action="resume", workflow_id=stop_workflow_id, reason="e2e resume")
+        assert resumed["status"] == "RUNNING", resumed
+        resumed_rows = managed_rows(kb, stop_workflow_id)
+        active_resumed_rows = [row for row in resumed_rows if row["status"] != "archived"]
+        resume_prefix_reused = active_resumed_rows[0]["id"] == stop_rows[0]["id"]
+        interrupted_task_recreated = active_resumed_rows[1]["id"] != stop_rows[1]["id"]
+        assert resume_prefix_reused and interrupted_task_recreated
+
+        deadline = time.monotonic() + 420
+        restarted_pid = 0
+        current_rows: list[dict] = []
+        while time.monotonic() < deadline:
+            conn = kb.connect()
+            try:
+                tick = kb.dispatch_once(
+                    conn,
+                    max_spawn=1,
+                    max_in_progress=1,
+                    max_in_progress_per_profile=1,
+                    stale_timeout_seconds=300,
+                )
+                capture_spawned(kb, tick, spawned)
+            finally:
+                conn.close()
+            controller(action="reconcile", workflow_id=stop_workflow_id)
+            current_rows = managed_rows(kb, stop_workflow_id)
+            current = next(
+                row for row in current_rows if row["id"] == active_resumed_rows[1]["id"]
+            )
+            if (
+                current["status"] == "running"
+                and marker.read_text().strip() == "2"
+            ):
+                restarted_pid = int(current["worker_pid"])
+                break
+            time.sleep(2)
+        assert restarted_pid and pid_alive(restarted_pid), current_rows
+        restart_tree = process_tree_snapshot(restarted_pid)
+        directly_restarted = controller(
+            action="restart",
+            workflow_id=stop_workflow_id,
+            task_id=active_resumed_rows[1]["id"],
+        )
+        assert directly_restarted["status"] == "RUNNING", directly_restarted
+        restart_tree_survivors = wait_snapshot_extinct(restart_tree)
+        assert not restart_tree_survivors, restart_tree_survivors
+        directly_restarted_rows = managed_rows(kb, stop_workflow_id)
+        direct_restart_same_task_id = any(
+            row["id"] == active_resumed_rows[1]["id"] and row["status"] == "ready"
+            for row in directly_restarted_rows
+        )
+        assert direct_restart_same_task_id
         stop_status = drive_workflow(kb, controller, stop_workflow_id, spawned, max_spawn=1)
         assert stop_status["status"] == "DONE", stop_status
         stop_rows = managed_rows(kb, stop_workflow_id)
@@ -713,7 +807,8 @@ def main() -> int:
             "stream.stage.1.item.1",
         ]
         assert pipeline_status["results"]["stream"]["outputs"] == {
-            "results": [{"done": "ok"}, {"done": "ok"}]
+            "results": [{"done": "ok"}, {"done": "ok"}],
+            "verdict": "pass",
         }
 
         repair_workspace = root / "repair-workspace"
@@ -761,7 +856,7 @@ def main() -> int:
             "name": "profile-bound-bounded-repair-canary",
             "request": "Prove one bounded reviewer-check, writer-fix, reviewer-check cycle.",
             "budget": {
-                "max_physical_nodes": 3,
+                "max_physical_nodes": 4,
                 "max_active": 1,
                 "max_elapsed_seconds": 900,
             },
@@ -1037,9 +1132,13 @@ def main() -> int:
                 for pid in worker_groups(kb, managed_workflow_id)
             }
         )
-        assert len(workers) == 16 and len(spawned) == 16, {
+        assert (
+            len(workers) == len(spawned)
+            and concurrency["peak_running"] == spec["budget"]["max_active"]
+        ), {
             "worker_event_pids": workers,
             "spawned_count": len(spawned),
+            "peak_running": concurrency["peak_running"],
         }
         expected_routes = {
             "codexluna": ("gpt-5.6-luna", "max"),
@@ -1058,7 +1157,7 @@ def main() -> int:
             assert effort_routes == [effort], item
             assert "network_access=false" in argv, item
             codex_home = Path(item["codex_home"] or "")
-            assert codex_home.parent == WORKER_CODEX_HOME / "runs", item
+            assert codex_home.parent == HERMES_HOME / "runtime/gpt56-ultracode/runs", item
             assert codex_home.name.startswith(f'{item["task_id"]}-'), item
             assert str(item["codex_home_config_hash"]).startswith("sha256:"), item
             assert item["codex_home_config_contract"] is True, item
@@ -1072,7 +1171,7 @@ def main() -> int:
             assert item["worker_birth_marker_regular"] is True, item
             assert item["worker_birth_marker_mode"] == "0o400", item
             assert item["worker_birth_marker_pid"] == item["worker_pid"], item
-        cleanup = quiesce_workers(workers, root, intervene=False)
+        cleanup = quiesce_workers(workers, root)
         assert not cleanup["remaining"], f"live worker/runtime pids: {cleanup['remaining']}"
         assert not cleanup["signaled"], cleanup
         worker_run_homes_removed = all(
@@ -1084,7 +1183,12 @@ def main() -> int:
         assert status["usage"]["total_tokens"] > 0, status["usage"]
         stop_journal = controller(action="events", workflow_id=stop_workflow_id, limit=500)
         journal_kinds = {event["kind"] for event in stop_journal}
-        assert {"uc_stopped", "uc_restarted", "uc_terminal"} <= journal_kinds, journal_kinds
+        assert {
+            "uc_stopped",
+            "uc_resumed",
+            "uc_attempt_restarted",
+            "uc_terminal",
+        } <= journal_kinds, journal_kinds
         candidate_after = {str(path): file_hash(path) for path in candidate_paths}
         solo_codex_after = {str(path): file_hash(path) for path in solo_codex_paths}
         core_after = git_snapshot(HERMES_REPO)
@@ -1092,10 +1196,7 @@ def main() -> int:
             "before": candidate_before,
             "after": candidate_after,
         }
-        assert solo_codex_after == solo_codex_before, {
-            "before": solo_codex_before,
-            "after": solo_codex_after,
-        }
+        assert solo_codex_after == solo_codex_before, "standalone Codex files changed"
         assert core_after == core_before, {"before": core_before, "after": core_after}
         evidence = {
             "result": "PASS",
@@ -1105,15 +1206,19 @@ def main() -> int:
             "tasks": [{"id": row["id"], "status": row["status"], "profile": row["assignee"]} for row in rows],
             "spawned": spawned,
             "pause_resume_same_task_ids": pause_resume_same_task_ids,
-            "stop_restart_resume": {
+            "stop_resume": {
                 "workflow_id": stop_workflow_id,
                 "terminal_status": stop_status["status"],
-                "same_task_ids": restart_same_task_ids,
+                "contiguous_prefix_reused": resume_prefix_reused,
+                "interrupted_task_recreated": interrupted_task_recreated,
                 "fresh_process_status": reloaded_stop["status"],
                 "completed_digest_preserved": stop_digest_preserved,
                 "interrupted_process_tree_size": len(stop_tree),
                 "interrupted_process_tree_survivors": stop_tree_survivors,
                 "interrupted_worker_terminated": not stop_tree_survivors,
+                "direct_restart_same_task_id": direct_restart_same_task_id,
+                "direct_restart_process_tree_size": len(restart_tree),
+                "direct_restart_process_tree_survivors": restart_tree_survivors,
             },
             "dynamic_pipeline": {
                 "workflow_id": pipeline_workflow_id,
@@ -1148,6 +1253,8 @@ def main() -> int:
             "active_tasks": len(active),
             "live_worker_pids": len(live),
             "worker_processes_spawned": len(workers),
+            "peak_concurrent_workers": concurrency["peak_running"],
+            "watcher_notification": watcher_notification,
             "cleanup_interventions": cleanup["signaled"],
             "runtime_health": runtime_health,
             "event_journal_kinds": sorted(journal_kinds),
@@ -1158,11 +1265,9 @@ def main() -> int:
                 "worker_run_homes_removed": worker_run_homes_removed,
                 "worker_agents_hash": candidate_after[str(WORKER_CODEX_HOME / "AGENTS.md")],
                 "worker_config_hash": candidate_after[str(WORKER_CODEX_HOME / "config.toml")],
-                "standalone_codex_hashes_before": solo_codex_before,
-                "standalone_codex_hashes_after": solo_codex_after,
                 "standalone_codex_modified": solo_codex_after != solo_codex_before,
             },
-            "loaded_plugin": str(Path(plugin.module.__file__).resolve()),
+            "loaded_plugin": str(Path(loaded_plugin_file).resolve()),
             "hermes_core": {
                 "before": core_before,
                 "after": core_after,
@@ -1177,6 +1282,18 @@ def main() -> int:
         print(json.dumps(evidence, sort_keys=True))
         return 0
     except BaseException as exc:
+        cleanup_errors: dict[str, str] = {}
+        for managed_workflow_id in reversed(workflow_ids):
+            try:
+                controller(
+                    action="cancel",
+                    workflow_id=managed_workflow_id,
+                    reason="e2e failure cleanup",
+                )
+            except Exception as cleanup_exc:
+                cleanup_errors[managed_workflow_id] = (
+                    f"{type(cleanup_exc).__name__}: {cleanup_exc}"
+                )
         failure_rows = [
             row
             for managed_workflow_id in workflow_ids
@@ -1189,8 +1306,11 @@ def main() -> int:
                 for pid in worker_groups(kb, managed_workflow_id)
             }
         )
-        if failure_workers:
-            quiesce_workers(failure_workers, root, natural_wait=0)
+        cleanup = (
+            quiesce_workers(failure_workers, root)
+            if failure_workers
+            else {"remaining": [], "signaled": []}
+        )
         failure = {
             "result": "FAIL",
             "workflow_id": workflow_id or None,
@@ -1199,6 +1319,8 @@ def main() -> int:
             "traceback": traceback.format_exc(),
             "spawned": spawned,
             "worker_event_pids": failure_workers,
+            "cleanup": cleanup,
+            "cleanup_errors": cleanup_errors,
             "temporary_board": str(root),
             "tasks": [
                 {

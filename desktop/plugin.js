@@ -24,10 +24,15 @@ const tone = status => status === 'DONE' ? 'success' : status === 'RUNNING' ? 'i
 
 function useRuns() {
   const previous = useRef(new Map())
-  const query = useQuery({
-    queryKey: [ID, 'workflows'],
-    queryFn: () => rest('/workflows?limit=100'),
+  const health = useQuery({
+    queryKey: [ID, 'health'],
+    queryFn: () => rest('/health'),
     refetchInterval: 2000
+  })
+  const query = useQuery({
+    queryKey: [ID, 'workflows', health.data?.workflow_event_cursor],
+    queryFn: () => rest('/workflows?limit=100'),
+    enabled: health.data?.workflow_event_cursor !== undefined
   })
   useEffect(() => {
     if (!query.data) return
@@ -39,7 +44,7 @@ function useRuns() {
       previous.current.set(run.workflow_id, run.status)
     }
   }, [query.data])
-  return query
+  return health.isError ? health : query
 }
 
 function RunList({ runs, selected, onSelect }) {
@@ -65,10 +70,10 @@ function RunList({ runs, selected, onSelect }) {
   })
 }
 
-function Control({ workflowId, action, disabled }) {
+function Control({ workflowId, action, disabled, taskId }) {
   const client = useQueryClient()
   const mutation = useMutation({
-    mutationFn: () => rest(`/workflows/${workflowId}/control`, { method: 'POST', body: { action } }),
+    mutationFn: () => rest(`/workflows/${workflowId}/control`, { method: 'POST', body: { action, ...(taskId ? { task_id: taskId } : {}) } }),
     onSuccess: () => {
       haptic('success')
       client.invalidateQueries({ queryKey: [ID] })
@@ -121,6 +126,17 @@ function Detail({ workflowId }) {
           className: 'flex items-center gap-2 rounded border border-(--ui-border) px-2 py-1.5 text-xs',
           children: [jsx(StatusDot, { status: tone(state) }), jsx('span', { className: 'flex-1 truncate', children: id }), jsx(Badge, { children: state })]
         }, id)) })
+      ] }),
+      jsxs('section', { children: [
+        jsx('h3', { className: 'mb-1 text-[10px] font-semibold uppercase tracking-wide text-(--ui-text-tertiary)', children: 'Physical agents' }),
+        jsx('div', { className: 'space-y-1', children: (run.physical || []).map(agent => jsxs('div', {
+          className: 'flex items-center gap-2 rounded border border-(--ui-border) px-2 py-1.5 text-xs',
+          children: [
+            jsx(StatusDot, { status: tone(agent.status) }),
+            jsx('span', { className: 'min-w-0 flex-1 truncate font-mono text-[10px]', children: `${agent.physical_node} · ${agent.task_id}` }),
+            jsx(Control, { workflowId, action: 'restart', taskId: agent.task_id, disabled: ended || !['ready', 'running'].includes(agent.status) })
+          ]
+        }, agent.task_id)) })
       ] }),
       jsxs('section', { children: [
         jsx('h3', { className: 'mb-1 text-[10px] font-semibold uppercase tracking-wide text-(--ui-text-tertiary)', children: 'Event journal' }),

@@ -109,7 +109,7 @@ def _codex_rollout_usage() -> tuple[dict[str, int], str] | None:
     return fields, f"codex-rollout:{rollouts.stem}"
 
 
-def _record_codex_usage(task_id: str, board: str | None) -> None:
+def _record_codex_usage(task_id: str, board: str | None, run_id: int) -> None:
     observed = _codex_rollout_usage()
     if observed is None:
         return
@@ -119,6 +119,7 @@ def _record_codex_usage(task_id: str, board: str | None) -> None:
         usage=usage,
         api_request_id=request_id,
         source="codex_rollout",
+        expected_run_id=run_id,
         board=board,
     )
 
@@ -138,21 +139,27 @@ def show() -> dict[str, Any]:
 
 def complete(raw: str | None) -> dict[str, Any]:
     task, run_id, board = _authorized_task()
-    _record_codex_usage(task.id, board)
-    exhausted = runtime.enforce_token_budget(task_id=task.id, board=board)
-    if exhausted is not None:
-        return exhausted
-    return runtime.complete_current_node(
+    result = runtime.complete_current_node(
         _payload(raw),
         task_id=task.id,
         expected_run_id=run_id,
         board=board,
     )
+    try:
+        _record_codex_usage(task.id, board, run_id)
+    except Exception as exc:  # telemetry must never invalidate accepted completion
+        return {**result, "telemetry_warning": type(exc).__name__}
+    workflow_id = result.get("workflow_id")
+    return (
+        runtime.status_workflow(workflow_id, board=board)
+        if isinstance(workflow_id, str)
+        else result
+    )
 
 
 def block(raw: str | None) -> dict[str, Any]:
     task, run_id, board = _authorized_task()
-    _record_codex_usage(task.id, board)
+    _record_codex_usage(task.id, board, run_id)
     return runtime.block_current_node(
         _payload(raw),
         task_id=task.id,

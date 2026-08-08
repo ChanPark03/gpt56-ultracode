@@ -1,13 +1,13 @@
 # Hermes-Native Ultracode Runtime — Design
 
-**Date:** 2026-08-02
-**Status:** Runtime v2 implemented; exact-candidate verification required for acceptance
+**Date:** 2026-08-05
+**Status:** Runtime v2.5.1 implemented; exact-candidate verification required for acceptance
 **Target:** `gpt56-ultracode` / `/gpt56-dynamyicworkflow`
-**Boundary:** user plugin + skill only; no changes under `~/.hermes/hermes-agent`
+**Boundary:** plugin-only runtime + skill over stock Hermes public plugin and Kanban surfaces
 
 ## 1. Decision
 
-Implement a finite declarative workflow runtime as a user plugin over existing Hermes Profiles and Kanban.
+Implement a dynamic declarative workflow runtime as a user plugin over existing Hermes Profiles and Kanban.
 
 ```text
 request
@@ -25,12 +25,12 @@ The plugin is not a second scheduler. Kanban remains the only task executor and 
 
 ## 2. Goals
 
-1. Have Main generate a fresh task-sized topology, role set, active width, and expansion budget from each durable request; the plugin never supplies a canned worker count.
+1. Have Main generate a fresh task-sized topology, role set, active width, and dynamic expansion guidance from each durable request; the plugin never supplies a canned worker count.
 2. Route physical nodes to the configured `codexluna`, `codexterra`, `codexsolwriter`, and `codexsolreviewer` profiles.
 3. Enforce dependencies and fan-in with existing Kanban task links.
 4. Persist the immutable workflow spec, node attempts, structured outputs, artifacts, and control events.
 5. Support mutation-free preview, immutable save/start approval, `status`, event journal, `pause`, `stop`, `resume`, `restart`, node approval, idempotent `cancel`, and `reconcile`.
-6. Enforce per-leaf context/tool envelopes and usage-aware token ceilings, task-proportional finite runtime budgets, bounded dynamic map/pipeline/loops, no-progress termination, and stale-result isolation. An already in-flight provider call may finish; hard bounds are runtime, elapsed time, graph size, and attempts.
+6. Enforce tool/approval boundaries, documented agent caps, explicit per-node liveness controls, bounded dynamic map/pipeline/loops, no-progress termination, and stale-result isolation. Preserve token, context-size, projected runtime, elapsed, and graph-size estimates as advisory telemetry.
 7. Survive Main/gateway/worker restart without rerunning completed nodes or duplicating materialized nodes.
 8. Leave zero actionable child cards and zero owned live workers after terminal success or verified cancellation.
 9. Keep external writes, destructive actions, deploys, money, secrets, and LIVE actions behind existing human approval boundaries.
@@ -41,11 +41,11 @@ The plugin is not a second scheduler. Kanban remains the only task executor and 
 - Arbitrary JavaScript, Python expressions, `eval`, or shell execution by the controller.
 - A new scheduler, queue, daemon, or workflow database. The Desktop pane is a read/control view over existing authenticated plugin APIs and Kanban events.
 - Cross-workflow result caching.
-- Mid-run mutation of an approved workflow graph. A changed graph starts a new workflow.
+- Mutation of the approved declarative definitions. Runtime map/pipeline/loop expansion remains output-driven; materially changed topology starts the next generated workflow.
 - Forcing durable Kanban execution for small direct tasks.
 - Universal Git/worktree/full-suite/release policy; those remain conditional node policy.
 - Replacing project tests or deterministic acceptance with LLM verdicts.
-- Claiming a provider-hard cumulative token cutoff: current hooks observe usage after a response and can stop subsequent work, not abort an in-flight call.
+- Claiming a provider-hard cumulative token cutoff: plugin accounting is telemetry and cannot stop subsequent tools, reject a graph, or reverse completion.
 
 ## 4. Existing Hermes primitives reused
 
@@ -56,14 +56,14 @@ The plugin is not a second scheduler. Kanban remains the only task executor and 
 | DAG and fan-in | `task_links` |
 | attempt history | `task_runs` |
 | structured handoff | completion `metadata` |
-| audit and replay | `task_events` |
+| audit and replay | plugin-owned `gpt56_ultracode_events` plus public stock lifecycle reads |
 | artifacts | task attachments / completion artifacts |
 | time bound | `max_runtime_seconds` |
 | retry breaker | `max_retries` and failure counter |
 | worker termination | plugin-local `psutil` process-tree inventory bound to task/run/claim, birth handoff, and run-fenced `block_task` |
 | human approval | plugin `pre_tool_call` approval directive |
 | policy veto | plugin `pre_tool_call` block directive |
-| lifecycle observation | `kanban_task_claimed/completed/blocked` hooks |
+| lifecycle observation | `kanban_task_completed/blocked` hooks |
 | custom agent surface | plugin `register_tool` / `register_command` |
 
 The existing `workflow_template_id` and `current_step_key` columns are forward-compatible placeholders that the dispatcher does not use. The plugin does not modify or depend on their dormant semantics.
@@ -109,7 +109,7 @@ No third-party dependency is added; use Python stdlib and installed Hermes APIs.
 Main/default profile gets one tool:
 
 ```text
-ultracode_workflow(action, workflow_id?, spec?, saved_name?, arguments?, approval_token?)
+ultracode_workflow(action, workflow_id?, spec?, saved_name?, arguments?, approval_token?, node_id?, task_id?)
 action = preview | save | load | list_saved | start | list | events | health |
          status | pause | stop | resume | restart | approve | cancel | reconcile
 ```
@@ -142,7 +142,7 @@ Otherwise Main acts directly or uses bounded `delegate_task` when inherited-mode
 
 ### 7.1 Top-level shape
 
-Every workflow declares `schema`, `name`, `request`, optional `size_guideline`, finite `budget`, and generated `nodes`. A non-trivial graph also declares one `return: {"node": ..., "field": ...}`. Main calculates `budget.max_active` as the smaller of the configured ceiling and the widest conflict-free ready wave. It calculates `budget.max_physical_nodes` from the worst-case static, map, pipeline, retry, and loop expansion. The default official size guideline is `medium` (aim below 15 agents), but guidance is not allocation and creates no minimum worker count. Plugin configuration exposes the official-compatible 16-concurrent/1,000-total runaway ceilings; it does not choose the run's topology or silently enlarge its requested budget.
+Every workflow declares `schema`, `name`, `request`, optional `size_guideline`, an advisory `budget`, and generated `nodes`. A non-trivial graph also declares one `return: {"node": ..., "field": ...}`. Main calculates `budget.max_active` as the smaller of the documented ceiling and the widest conflict-free ready wave. It calculates `budget.max_physical_nodes` from the worst-case static, map, pipeline, retry, and loop expansion. The default official size guideline is `medium` (aim below 15 agents), but guidance is not allocation and creates no minimum worker count. Plugin configuration exposes only the official-compatible 16-concurrent/1,000-total hard agent ceilings; it does not choose the run's topology or silently shrink its requested token/time/context guidance.
 
 ### 7.2 Task node
 
@@ -212,7 +212,7 @@ The logical loop materializes physical cards such as `quality.check.0`, `quality
 - `until` satisfied;
 - unchanged runtime-hashed `progress_artifacts`, or substitution of a different resolved path for the same output key, after a write fix → `NO_PROGRESS`;
 - `max_iterations` exhausted → `SAFETY_CAP`;
-- worker block or total budget exhaustion.
+- worker block.
 
 A failed correctness gate never becomes PASS because a budget ended. Both check
 and fix must declare `progress_key`; a write-mode fix must also declare one or
@@ -226,13 +226,13 @@ Prompts and declared inputs may reference only:
 
 ```text
 ${request}
-${args.<typed_input>}
+${args} / ${args.<key>}
 ${nodes.<node_id>.outputs.<declared_key>}
 ${item} / ${index}                 # map/pipeline templates
 ${previous}                        # later pipeline stages and loop check/fix
 ```
 
-Resolution is one lexical pass over references authored in the original validated template. Typed arguments are bound into approval identity and `${args.*}` is resolved in that same pass; the top-level `request` is separately resolved once from its own original text and then inserted opaquely. Argument, request, dynamic `item`/`index`/`previous`, and output-derived strings are never rescanned as template syntax. One canonical lowercase identifier grammar, including `_` and `-`, governs declared outputs, validation, and runtime reference parsing. A condition or direct `${nodes.*}` prompt reference may read only a transitive `needs` ancestor; map/pipeline list sources remain direct dependencies. An authored prompt, `when`, or map/pipeline list-source output reference requires durable completed/adopted producer metadata and a present declared key before consumer-card creation; the same rail accepts completed dynamic aggregate events and fences archived continue-failure task identities separately. Missing or skipped data fails closed, while an explicitly produced JSON `null` is a valid reference value (and still fails the list type check). Undeclared, non-ancestor, cyclic, secret-bearing, oversized, or runtime-overflow references fail closed. Secret argument names are rejected; credential-looking durable values are serialized as `[REDACTED]`.
+Resolution is one lexical pass over references authored in the original validated template. Run arguments may be any JSON value; `${args}` binds the whole value and an untyped object may use `${args.*}`. Optional typed inputs remain a Hermes extension. Arguments bind into approval identity in the same pass; the top-level `request` is separately resolved once from its own original text and then inserted opaquely. Argument, request, dynamic `item`/`index`/`previous`, and output-derived strings are never rescanned as template syntax. One canonical lowercase identifier grammar, including `_` and `-`, governs declared outputs, validation, and runtime reference parsing. A condition or direct `${nodes.*}` prompt reference may read only a transitive `needs` ancestor; map/pipeline list sources remain direct dependencies. An authored prompt, `when`, or map/pipeline list-source output reference requires durable completed/adopted producer metadata and a present declared key before consumer-card creation; the same rail accepts completed dynamic aggregate events and fences archived continue-failure task identities separately. Missing or skipped data fails closed, while an explicitly produced JSON `null` is a valid reference value (and still fails the list type check). Undeclared, non-ancestor, cyclic, secret-bearing, oversized, or runtime-overflow references fail closed. Secret argument names are rejected; credential-looking durable values are serialized as `[REDACTED]`.
 
 The declared return node is unconditional, terminal, transitively depends on every required node, and names one declared output field. The bounded terminal notification carries compact identity/verdict/digest metadata plus a selective status reference; Main fetches only the durable return value once when that reference is present. A map or pipeline exposes aggregate `results` and a fail-closed aggregate `verdict`; a synthesis agent is not mandatory when another terminal verifier can return the result directly.
 
@@ -244,7 +244,7 @@ Before any card is created, the plugin rejects:
 - duplicate/invalid node IDs;
 - unknown dependency, self-link, or cycle outside a declared loop;
 - unbounded loop or missing progress key;
-- missing/zero/over-ceiling budget;
+- missing/non-positive budget or documented agent-cap overflow;
 - missing per-node runtime cap;
 - leaf profile with nested-spawn authority;
 - read-only reviewer configured as a writer;
@@ -325,13 +325,11 @@ uc_terminal
 uc_reconcile_error
 ```
 
-No new table or database is created. A small cross-process lock file serializes reconcile/materialization; it stores no workflow data.
-
-Hermes exposes public task/run/reclaim functions but no public arbitrary-event
-append function. The plugin therefore contains one narrow Kanban adapter that
-uses the existing `write_txn` and `task_events` schema. It checks the required
-columns at startup and fails closed on schema drift; the coupling is not spread
-through the reconciler.
+The plugin creates one namespaced `gpt56_ultracode_events` table through the
+public board connection and `write_txn` surface. It never reads or writes stock
+Hermes tables directly. Legacy `uc_*` task events remain readable through the
+public `list_events` function. A small cross-process lock file serializes
+reconcile/materialization; it stores no workflow data.
 
 ## 10. Reconciliation algorithm
 
@@ -341,8 +339,8 @@ Every reconcile runs under the per-workflow lock:
 2. Read all plugin events and physical cards for the workflow.
 3. Adopt and verify every completed managed node's current run metadata and input digest. A protocol-only terminal caused by absent structured metadata may be cleared by `uc_terminal_recovered` only when valid metadata later commits; semantic blockers remain terminal.
 4. Derive logical node state and loop iteration state.
-5. Apply elapsed/node/active budgets. A new card's runtime is clamped to the
-   smaller of its declared cap and the workflow's remaining elapsed budget.
+5. Apply Claude's active/total agent limits, the independent serialization
+   bounds, and explicit per-node runtime. Workflow elapsed is advisory.
 6. If paused, waiting approval, cancelling, or terminal, create nothing.
 7. Mark condition-false nodes skipped.
 8. Materialize every dependency-satisfied node up to `max_active`.
@@ -350,7 +348,7 @@ Every reconcile runs under the per-workflow lock:
 10. Create fan-in cards with every physical parent link.
 11. Close the root only when every required logical node is successful/skipped and deterministic acceptance is satisfied.
 
-Reconcile is idempotent. Repeating it after a crash creates no duplicate card and reruns no completed node. Continue-policy archive and failure evidence share one transaction; an older archived row missing that evidence is repaired idempotently.
+Reconcile is idempotent. Repeating it after a crash creates no duplicate card and reruns no completed node. Stock card archive and plugin failure evidence cannot share one transaction; an archived row missing that evidence is repaired idempotently on the next reconcile.
 
 Triggers:
 
@@ -378,11 +376,11 @@ For Git/external candidates, project policy may require independently observed S
 
 ## 12. Pause, stop, resume, and restart
 
-`pause` atomically records `uc_paused` and places currently `ready` managed cards into a plugin pause hold using a ready-only CAS that also requires no run, claim, or worker PID. Cards already `running`, including a card whose dispatcher claim wins that CAS, are allowed to finish; their completion records output but materializes no successor.
+`pause` records `uc_paused` and places currently `ready` managed cards into a hold with stock public `block_task`. Cards already `running` are allowed to finish; their completion records output but materializes no successor. Stock Hermes exposes no public atomic ready-only claim/spawn fence, so a dispatcher claim racing this transition may briefly start before the next reconcile observes and holds it.
 
-`resume` releases only cards held by that exact pause/stop event, preserves completed attempts and budgets, then reconciles the same immutable graph. Worker- or human-blocked cards are not silently unblocked.
+`resume` after pause releases only cards held by that exact pause event. Resume after a hard stop follows Claude's cache rule: materialization order defines agent start order, the completed prefix before the first incomplete card is reused, and that card plus every later card is archived and rematerialized through native dependencies. Worker- or human-blocked cards outside that stop are not silently unblocked.
 
-`stop` is distinct from pause: an unclaimed ready card is held only by the same ready/no-run/no-claim CAS; if a dispatcher claim wins, control rereads the running row and remains pending until the verified worker rail can terminate it. For a running card, stop proves a plugin-owned local worker was terminated, then uses a run-fenced native block before recording a durable stopped hold. A `running` card with no registered PID is an unresolved claim→spawn barrier and remains `STOP_PENDING`; pending stops are keyed by logical-node scope, so an unrelated node's `uc_stopped` event cannot clear a workflow-wide or different-node stop. Before app-server launch, the exclusive per-run wrapper home atomically records the parent worker PID in a mode-0400 birth handoff marker. The plugin opens the private directories and marker with no-follow descriptors, verifies ownership/mode/link count, binds marker time and PID to durable claim/spawn events plus exact `psutil` create-time and task/run/claim environment, then persists `uc_worker_birth` for that run. Missing or conflicting birth evidence remains pending. Control snapshots the birth-bound root, descendants, and all same-attempt marker matches; `AccessDenied` or other same-user inventory uncertainty is not an empty tree and therefore cannot authorize terminal status. Only a complete inventory with every captured identity extinct permits the run-fenced hold and `STOPPED`. PID reuse, marker mismatch, a surviving/detached descendant, or hold CAS uncertainty remains pending. Completed result metadata and interrupted workspaces survive reload. `restart` releases only stopped cards, restores their original assignees, and creates a fresh task run for interrupted work; completed logical nodes are never rerun.
+`stop` is distinct from pause: queued cards use stock public `block_task`; a dispatcher claim racing that public transition is handled on the next reconcile. For a running card, stop proves a plugin-owned local worker was terminated, then uses public run-fenced `block_task` before recording a durable stopped hold. A `running` card with no registered PID is an unresolved claim→spawn barrier and remains `STOP_PENDING`; status/reconcile automatically retries that durable request after PID registration. Pending stops are keyed by logical-node scope, so an unrelated node's `uc_stopped` event cannot clear a workflow-wide or different-node stop. Before app-server launch, the exclusive per-run wrapper home atomically records the parent worker PID in a mode-0400 birth handoff marker. The plugin opens the private directories and marker with no-follow descriptors, verifies ownership/mode/link count, binds marker time and PID to durable claim/spawn events plus exact `psutil` create-time and task/run/claim identity, then persists `uc_worker_birth` for that run. Missing or conflicting birth evidence remains pending. Control freezes and terminates only exact birth-bound process handles, repeatedly adopts marker-authenticated descendants, and rechecks birth identity before every escalation; bare numeric PID or process-group signaling is never an ownership proof. `AccessDenied` or other same-user inventory uncertainty is not an empty tree and therefore cannot authorize terminal status. Only a complete inventory with every captured identity extinct and the private per-run home removed permits the run-fenced hold and `STOPPED`. PID reuse, marker mismatch, a surviving/detached descendant, cleanup failure, or hold uncertainty remains pending. `restart` accepts a physical `task_id`, retries PID handoff durably when needed, and hold→unblocks only that selected attempt to create a fresh task run.
 
 ## 13. Approval
 
@@ -424,7 +422,7 @@ Read, implementation, and verification tools remain profile/toolset constrained.
 - `kanban_task_completed` runs in the worker process; each worker profile therefore receives the same plugin by symlink/config activation.
 - Hook exceptions cannot corrupt Kanban transitions. Missed hook work is recovered by idempotent reconciliation.
 - The worker wrapper rejects caller attempts to override `model` or `model_reasoning_effort`; fixed profile pins are the only effective route values.
-- Each task/run gets a newly created `CODEX_HOME` under shared external state at `~/.hermes/runtime/gpt56-ultracode/runs` (`HERMES_GPT56_RUN_ROOT` overrides it). Main and isolated profiles resolve the same root. Before app-server launch the wrapper atomically writes its parent worker PID as an owned mode-0400 birth handoff marker. Config is copied, `AGENTS.md` points to the immutable template, and authentication is copied as a mode-0600 regular file—never symlinked to standalone `~/.codex/auth.json`. At completion the fenced worker bridge reads only the latest Codex rollout token-count event, records exact cumulative usage, enforces the node budget, and the wrapper removes the run home when app-server exits, including handled termination.
+- Each task/run gets a newly created `CODEX_HOME` under shared external state at `~/.hermes/runtime/gpt56-ultracode/runs` (`HERMES_GPT56_RUN_ROOT` overrides it). Main and isolated profiles resolve the same root. Before app-server launch the wrapper atomically writes its parent worker PID as an owned mode-0400 birth handoff marker. Config is copied, `AGENTS.md` points to the immutable template, and authentication is copied as a mode-0600 regular file—never symlinked to standalone `~/.codex/auth.json`. A valid bridge or exact final app-server JSON envelope is durably accepted first; the fenced worker bridge then records the latest Codex rollout token-count telemetry. Telemetry failure cannot reverse completion, and the wrapper removes the run home when app-server exits, including handled termination.
 
 ## 17. Status model
 
@@ -450,7 +448,7 @@ CANCELLED
 - logical and physical node states;
 - profile routes and current run IDs;
 - elapsed/node/active/loop/dynamic budgets and progress;
-- per-leaf declared context/tool/token target plus separately reported observed and estimated token usage; exact Codex rollout exhaustion blocks that completion after the already-finished call;
+- per-leaf declared context/tool/token guidance plus separately reported observed and estimated token usage and graph/runtime projections; this opt-in Ultracode surface hides the redundant large-workflow warning, and accounting never blocks or reverses completion;
 - preserved completed results and output digests;
 - terminal reason; the authenticated events endpoint returns the append-only journal used by Desktop;
 - orphan/actionable counts.
@@ -470,7 +468,7 @@ It distinguishes policy configuration, materialized cards, active workers, and s
 | worker blocks | workflow BLOCKED; no blind auto-unblock |
 | stale late completion | reject by run/input digest |
 | loop unchanged | `NO_PROGRESS` |
-| node/workflow budget | `SAFETY_CAP`, never PASS |
+| documented agent cap | `SAFETY_CAP`, never PASS |
 | cancellation uncertainty | `CANCEL_PENDING`, never claim zero orphans |
 | plugin disabled | existing cards remain durable; no new successors until re-enabled/reconciled; skill reports policy-only mode |
 
@@ -486,15 +484,15 @@ Use a temporary `HERMES_HOME` and Kanban DB. No network or model calls.
 4. condition false skips; true materializes once;
 5. loop executes check→fix→check and ends on PASS;
 6. unchanged artifact bytes with a changed worker revision, or substitution of a different path, end `NO_PROGRESS`, while changed designated bytes at the same path with the same revision authorize recheck;
-7. iteration/node/time caps end `SAFETY_CAP`;
+7. loop/physical-node caps end `SAFETY_CAP`; elapsed overshoot remains advisory state;
 8. stale task/run/input completion is blocked;
-9. pause differs from hard stop; reload preserves `STOPPED`; restart reuses completed results and gives only interrupted work a fresh run;
+9. pause differs from hard stop; reload preserves `STOPPED`; hard-stop resume reuses only the contiguous completed prefix, and selected-agent restart gives that agent a fresh run;
 10. high-risk node waits for exact approval;
 11. bounded map/pipeline expansion streams each item without a global stage barrier, enforces failure policy, requires synthesis templates to consume each item/direct parent/previous physical stage, resolves loop `${previous}` from check↔fix outputs, treats argument/item/previous/output-derived reference text as opaque, blocks a consumer of skipped/missing producer output while preserving explicit JSON null, and uses one identifier grammar for admission and resolution;
-12. typed saved arguments bind before immutable plan approval;
-13. tool/context envelopes and credential redaction fail closed; completion outputs retain the 64 KiB/depth-20/item-count caps before and after redaction, verdict and summary are raw-bounded then redacted before digesting or persistence, and summary plus metadata, raw/semantic digest envelopes, and persisted metadata are each capped at 64 KiB; block reasons are raw-bounded, redacted, re-bounded, and persisted only in normalized form; dynamic aggregate output is capped at 256 KiB before persistence; token usage exhaustion stops subsequent work and reports any one-call overshoot honestly;
+12. arbitrary JSON saved arguments bind before immutable plan approval; project definitions precede personal definitions on name conflict;
+13. tool allowlists and credential redaction fail closed; completion outputs retain the 64 KiB/depth-20/item-count caps before and after redaction, verdict and summary are raw-bounded then redacted before digesting or persistence, and summary plus metadata, raw/semantic digest envelopes, and persisted metadata are each capped at 64 KiB; block reasons are raw-bounded, redacted, re-bounded, and persisted only in normalized form; dynamic aggregate output is capped at 256 KiB before persistence; token/context/elapsed overshoot remains visible telemetry and cannot stop tools or accepted completion;
 14. two concurrent reconciles create one physical card;
-15. ready hold versus dispatcher claim is a ready-only CAS; a lost CAS stays pending on the running row. Stop/cancel then requires a durable birth-bound worker identity and complete descendant/marker inventory; PID reuse, wrong claim, or `AccessDenied` stays pending, while a proven live tree terminates, preserves completed output digest, and leaves zero actionable children;
+15. ready hold uses stock public `block_task`; a dispatcher claim racing that transition is observed and handled on the next reconcile. Stop/cancel then requires a durable birth-bound worker identity and complete descendant/marker inventory; PID reuse, wrong claim, or `AccessDenied` stays pending, while a proven live tree terminates, preserves completed output digest, and leaves zero actionable children;
 16. managed leaf cannot spawn or bypass structured completion;
 17. restart/continued-session reconstruction through the production-shaped pre-LLM hook discovers custom boards, isolates malformed workflows and broken boards so later candidates still reconcile, produces the same status with no duplicate side effect, and rejects a forged root completion summary as semantic `DONE` evidence;
 18. static and dynamic terminal returns persist exactly the declared value and preserve non-pass dynamic verdicts; the one bounded background notification carries a selective fetch reference and blocks foreground/manual wait-poll-log supervision.
@@ -519,7 +517,7 @@ The canary must prove:
 - structured metadata, immutable plan approval, and digest binding;
 - pause/resume on the same cards;
 - hard stop of a live worker and its captured app-server descendants, fresh-process `STOPPED`, and restart of only the interrupted leaf;
-- one bounded repair and finite termination;
+- one bounded repair and deterministic termination;
 - scoped approval plus cancellation that preserves a completed result and kills the in-flight worker;
 - app-server leaves read and terminalize through native tools when exposed or the fenced worker CLI bridge when they are not;
 - final zero actionable managed cards and zero owned worker processes without test cleanup signals;
@@ -537,9 +535,7 @@ The canary must prove:
 
 ## 20. Configuration ceilings
 
-The spec always supplies task-proportional budgets. Defaults stay conservative (`32` physical, `8` active, `3` loop iterations). Operators may raise them without code changes through `HERMES_ULTRACODE_MAX_PHYSICAL_NODES`, `HERMES_ULTRACODE_MAX_ACTIVE`, `HERMES_ULTRACODE_MAX_LOOP_ITERATIONS`, `HERMES_ULTRACODE_MAX_NODE_RUNTIME_SECONDS`, and `HERMES_ULTRACODE_MAX_WORKFLOW_ELAPSED_SECONDS`. `HERMES_GPT56_RUN_ROOT` changes only the shared private runtime-state location.
-
-Absolute plugin-only caps remain `1000` physical nodes, `16` active leaves, `10` loop iterations, and 24 hours for node/workflow elapsed time. These ceilings stop runaway execution; reaching one is not acceptance. Main normally chooses smaller values, and local CPU/IO policy may require substantially lower active width.
+The only plugin hard ceilings are 1,000 worst-case agents (including every declared retry) and 16 active leaves, configurable downward through `HERMES_ULTRACODE_MAX_PHYSICAL_NODES` and `HERMES_ULTRACODE_MAX_ACTIVE`. The spec still supplies positive per-node runtime/retry/loop controls and task-proportional token/context/elapsed guidance. Those guidance values have no ambient plugin maximum and never imply acceptance failure. `HERMES_GPT56_RUN_ROOT` changes only the shared private runtime-state location.
 
 ## 21. Delivery boundary
 
@@ -550,7 +546,9 @@ Implementation may modify only:
 - plugin activation/symlinks for default and the four named profiles;
 - local backup/test artifacts.
 
-Any discovered requirement for a Hermes core modification stops implementation and is reported as a blocker for separate approval.
+The runtime is plugin-only and activates against stock Hermes public plugin,
+hook, Profile, and Kanban surfaces. It neither patches nor requires a companion
+Hermes core build.
 
 Runtime claims remain layered:
 

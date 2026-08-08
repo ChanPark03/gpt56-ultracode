@@ -7,6 +7,8 @@ trust-boundary validation can be tested directly.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -15,6 +17,8 @@ import os
 import re
 import secrets
 import shlex
+import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -22,6 +26,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +40,9 @@ NODE_ID_RE = re.compile(rf"^{ID_PATTERN}$")
 SAVE_NAME_RE = re.compile(rf"^{ID_PATTERN}$")
 REF_RE = re.compile(rf"\$\{{nodes\.({ID_PATTERN})\.outputs\.({ID_PATTERN})\}}")
 ANY_REF_RE = re.compile(r"\$\{([^{}]+)\}")
-ARG_REF_RE = re.compile(r"\$\{args\.([a-z][a-z0-9_-]{0,63})\}")
+ARG_REF_RE = re.compile(rf"\$\{{args(?:\.({ID_PATTERN}))?\}}")
+BOUND_LITERAL_RE = re.compile(r"\x1euc:([A-Za-z0-9_-]*)\x1f")
+PROMPT_TOKEN_RE = re.compile(r"\$\{([^{}]+)\}|\x1euc:([A-Za-z0-9_-]*)\x1f")
 TOP_KEYS = {"schema", "name", "request", "budget", "nodes", "inputs", "size_guideline", "return"}
 RETURN_KEYS = {"node", "field"}
 BUDGET_KEYS = {"max_physical_nodes", "max_active", "max_elapsed_seconds"}
@@ -74,7 +81,12 @@ PROFILE_MODES = {
 }
 WORKSPACE_KINDS = {"scratch", "dir", "worktree"}
 FINAL_STATUSES = {"DONE", "NO_PROGRESS", "SAFETY_CAP", "CANCELLED", "BLOCKED", "STOPPED"}
-ATTENTION_STATUSES = {"WAITING_APPROVAL", "PAUSED"}
+ATTENTION_STATUSES = {
+    "WAITING_APPROVAL",
+    "PAUSED",
+    "STOP_PENDING",
+    "CANCEL_PENDING",
+}
 
 CONTROL_TOOLS = {
     "ultracode_node",
@@ -95,16 +107,10 @@ FORBIDDEN_LEAF_TOOLS = {"delegate_task", "kanban_create", "cronjob"}
 DEFAULT_CEILINGS = {
     "max_physical_nodes": 1000,
     "max_active": 16,
-    "max_loop_iterations": 3,
-    "max_node_runtime_seconds": 3600,
-    "max_workflow_elapsed_seconds": 7200,
 }
 ABSOLUTE_CEILINGS = {
     "max_physical_nodes": 1000,
     "max_active": 16,
-    "max_loop_iterations": 10,
-    "max_node_runtime_seconds": 86_400,
-    "max_workflow_elapsed_seconds": 86_400,
 }
 SIZE_GUIDELINES = {
     "unrestricted": {},
@@ -112,17 +118,24 @@ SIZE_GUIDELINES = {
     "medium": {"maximum_exclusive": 15},
     "large": {"maximum_exclusive": 50},
 }
+LARGE_WORKFLOW_TOKEN_WARNING = 1_500_000
+DEFAULT_LARGE_WORKFLOW_AGENT_WARNING = 25
+SQLITE_INTEGER_MAX = (1 << 63) - 1
 MAX_COMPLETION_OUTPUT_BYTES = 64 * 1024
 MAX_DYNAMIC_OUTPUT_BYTES = 256 * 1024
 MAX_OUTPUT_DEPTH = 20
 MAX_OUTPUT_ITEMS = 10_000
 TERMINAL_RETURN_PATH = "terminal_result.return_value"
+UC_EVENT_ID_BASE = 1 << 60
+UC_EVENT_TABLE = "gpt56_ultracode_events"
+
 CEILING_ENV = {
     key: f"HERMES_ULTRACODE_{key.upper()}" for key in DEFAULT_CEILINGS
 }
-LIFECYCLE_MARKER_ENV = "GPT56_ULTRACODE_ATTEMPT"
+LIFECYCLE_MARKER_ENV = "HERMES_KANBAN_ATTEMPT_MARKER"
 _LOCK_STATE = threading.local()
 _WATCHER_PROCESSES: dict[str, str] = {}
+ARGUMENTS_UNSET = object()
 
 
 class WorkflowError(ValueError):
@@ -130,7 +143,28 @@ class WorkflowError(ValueError):
 
 
 class BudgetExhausted(WorkflowError):
-    """A finite workflow budget prevents further materialization."""
+    """An explicit workflow safety boundary prevents further materialization."""
+
+
+class UCEvent:
+    __slots__ = ("id", "task_id", "run_id", "kind", "payload", "created_at")
+
+    def __init__(
+        self,
+        *,
+        id: int,
+        task_id: str,
+        run_id: int | None,
+        kind: str,
+        payload: object,
+        created_at: int,
+    ) -> None:
+        self.id = id
+        self.task_id = task_id
+        self.run_id = run_id
+        self.kind = kind
+        self.payload = payload
+        self.created_at = created_at
 
 
 def _sensitive_key(key: str) -> bool:
@@ -157,14 +191,23 @@ def _redact(value: object, *, key: str = "") -> object:
 
 
 def _json_domain(value: object, *, label: str = "JSON value") -> None:
-    if isinstance(value, float) and not math.isfinite(value):
-        raise WorkflowError(f"{label} contains a non-finite number")
-    if isinstance(value, dict):
-        for item in value.values():
-            _json_domain(item, label=label)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            _json_domain(item, label=label)
+    pending = [(value, False)]
+    active: set[int] = set()
+    while pending:
+        current, leaving = pending.pop()
+        if isinstance(current, (dict, list, tuple)):
+            identity = id(current)
+            if leaving:
+                active.remove(identity)
+                continue
+            if identity in active:
+                raise WorkflowError(f"{label} contains a circular reference")
+            active.add(identity)
+            pending.append((current, True))
+            values = current.values() if isinstance(current, dict) else current
+            pending.extend((item, False) for item in values)
+        elif isinstance(current, float) and not math.isfinite(current):
+            raise WorkflowError(f"{label} contains a non-finite number")
 
 
 def _exact_json(value: object) -> str:
@@ -173,7 +216,7 @@ def _exact_json(value: object) -> str:
         return json.dumps(
             value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
         )
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise WorkflowError("value is outside the JSON domain") from exc
 
 
@@ -184,7 +227,10 @@ def _enforce_json_bounds(
     max_bytes: int,
     max_depth: int | None = MAX_OUTPUT_DEPTH,
     max_items: int | None = MAX_OUTPUT_ITEMS,
+    limit_message: str | None = None,
 ) -> None:
+    byte_limit_error = limit_message or f"{label} exceed {max_bytes} bytes"
+    _json_domain(value, label=label)
     pending = [(value, 0)]
     items = 1
     while pending:
@@ -202,9 +248,23 @@ def _enforce_json_bounds(
                 raise WorkflowError(f"{label} contains more than {max_items} values")
             pending.extend((item, depth + 1) for item in current)
         elif isinstance(current, str) and len(current) > max_bytes:
-            raise WorkflowError(f"{label} exceed {max_bytes} bytes")
-    if len(_exact_json(value).encode()) > max_bytes:
-        raise WorkflowError(f"{label} exceed {max_bytes} bytes")
+            raise WorkflowError(byte_limit_error)
+    encoder = json.JSONEncoder(
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    encoded_size = 0
+    try:
+        for chunk in encoder.iterencode(value):
+            encoded_size += len(chunk.encode())
+            if encoded_size > max_bytes:
+                raise WorkflowError(byte_limit_error)
+    except WorkflowError:
+        raise
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise WorkflowError("value is outside the JSON domain") from exc
 
 
 def canonical_json(value: object) -> str:
@@ -254,12 +314,16 @@ def _unknown(obj: dict[str, Any], allowed: set[str], label: str) -> None:
         raise WorkflowError(f"unknown {label} field(s): {', '.join(extra)}")
 
 
-def _positive_int(value: object, label: str, ceiling: int) -> int:
+def _positive_int(value: object, label: str, ceiling: int | None = None) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise WorkflowError(f"{label} must be a positive integer")
-    if value > ceiling:
+    if ceiling is not None and value > ceiling:
         raise WorkflowError(f"{label} exceeds ceiling {ceiling}")
     return value
+
+
+def _worker_task_id(task_id: str | None) -> str:
+    return os.environ.get("HERMES_KANBAN_TASK", "") or task_id or ""
 
 
 def _matches_input_type(value: object, type_name: str) -> bool:
@@ -280,8 +344,6 @@ def _validate_inputs(value: object) -> dict[str, dict[str, Any]]:
     inputs = _mapping(value, "inputs")
     for name, definition in inputs.items():
         _id(name, "input name")
-        if _sensitive_key(name):
-            raise WorkflowError(f"secret input {name} must come from the worker environment, not durable workflow args")
         definition = _mapping(definition, f"input {name}")
         _unknown(definition, INPUT_KEYS, f"input {name}")
         type_name = definition.get("type")
@@ -294,10 +356,10 @@ def _validate_inputs(value: object) -> dict[str, dict[str, Any]]:
     return inputs
 
 
-def _string(value: object, label: str, *, maximum: int = 20_000) -> str:
+def _string(value: object, label: str, *, maximum: int | None = None) -> str:
     if not isinstance(value, str) or not value.strip():
         raise WorkflowError(f"{label} must be a non-empty string")
-    if len(value.encode()) > maximum:
+    if maximum is not None and len(value.encode()) > maximum:
         raise WorkflowError(f"{label} is too large")
     return value
 
@@ -372,7 +434,6 @@ def _validate_agent(
     *,
     label: str,
     profiles: set[str],
-    ceilings: dict[str, int],
     template: bool,
 ) -> dict[str, Any]:
     node = _mapping(value, label)
@@ -397,7 +458,7 @@ def _validate_agent(
     _positive_int(
         node.get("max_runtime_seconds"),
         f"{label}.max_runtime_seconds",
-        ceilings["max_node_runtime_seconds"],
+        SQLITE_INTEGER_MAX,
     )
     retries = node.get("max_retries", 0)
     if isinstance(retries, bool) or not isinstance(retries, int) or not 0 <= retries <= 5:
@@ -422,12 +483,8 @@ def _validate_agent(
     forbidden = sorted(set(tools) & FORBIDDEN_LEAF_TOOLS)
     if forbidden:
         raise WorkflowError(f"{label}.tools cannot enable nested orchestration: {', '.join(forbidden)}")
-    _positive_int(node.get("max_tokens", 200_000), f"{label}.max_tokens", 2_000_000)
-    _positive_int(
-        node.get("max_context_chars", 50_000),
-        f"{label}.max_context_chars",
-        200_000,
-    )
+    _positive_int(node.get("max_tokens", 200_000), f"{label}.max_tokens")
+    _positive_int(node.get("max_context_chars", 50_000), f"{label}.max_context_chars")
     approval = node.get("approval", "none")
     if approval not in {"none", "required"}:
         raise WorkflowError(f"{label}.approval must be none or required")
@@ -437,6 +494,10 @@ def _validate_agent(
     if not template and "when" in node:
         _validate_condition(node["when"], f"{label}.when")
     return node
+
+
+def _agent_attempts(agent: dict[str, Any]) -> int:
+    return 1 + int(agent.get("max_retries", 0))
 
 
 def _ancestors(node_id: str, deps: dict[str, list[str]]) -> set[str]:
@@ -458,7 +519,11 @@ def validate_spec(
     ceilings: dict[str, int] | None = None,
 ) -> dict[str, object]:
     """Return a canonical deep copy or fail before any durable mutation."""
-    ceilings = {**configured_ceilings(), **(ceilings or {})}
+    supplied_ceilings = ceilings or {}
+    for name, absolute in ABSOLUTE_CEILINGS.items():
+        if name in supplied_ceilings:
+            _positive_int(supplied_ceilings[name], f"{name} ceiling", absolute)
+    ceilings = {**configured_ceilings(), **supplied_ceilings}
     root = _mapping(spec, "workflow")
     _unknown(root, TOP_KEYS, "workflow")
     if root.get("schema") != SCHEMA_VERSION:
@@ -472,9 +537,11 @@ def validate_spec(
         )
     inputs = _validate_inputs(root.get("inputs", {}))
     for expression in ANY_REF_RE.findall(root["request"]):
+        if expression == "args":
+            continue
         if expression.startswith("args."):
             argument = expression[5:]
-            if argument not in inputs:
+            if inputs and argument not in inputs:
                 raise WorkflowError(f"request uses unknown input {argument}")
             continue
         if expression.startswith("nodes."):
@@ -487,11 +554,7 @@ def validate_spec(
         budget.get("max_physical_nodes"), "max_physical_nodes", ceilings["max_physical_nodes"]
     )
     max_active = _positive_int(budget.get("max_active"), "max_active", ceilings["max_active"])
-    _positive_int(
-        budget.get("max_elapsed_seconds"),
-        "max_elapsed_seconds",
-        ceilings["max_workflow_elapsed_seconds"],
-    )
+    _positive_int(budget.get("max_elapsed_seconds"), "max_elapsed_seconds")
     if max_active > max_nodes:
         raise WorkflowError("max_active cannot exceed max_physical_nodes")
 
@@ -508,15 +571,11 @@ def validate_spec(
             raise WorkflowError(f"duplicate node id: {node_id}")
         kind = node.get("kind")
         if kind == "task":
-            _validate_agent(node, label=f"node {node_id}", profiles=profiles, ceilings=ceilings, template=False)
-            worst_physical += 1
+            _validate_agent(node, label=f"node {node_id}", profiles=profiles, template=False)
+            worst_physical += _agent_attempts(node)
         elif kind == "loop":
             _unknown(node, LOOP_KEYS, f"node {node_id}")
-            iterations = _positive_int(
-                node.get("max_iterations"),
-                f"node {node_id}.max_iterations",
-                ceilings["max_loop_iterations"],
-            )
+            iterations = _positive_int(node.get("max_iterations"), f"node {node_id}.max_iterations")
             _id(node.get("progress_key"), f"node {node_id}.progress_key")
             until = _mapping(node.get("until"), f"node {node_id}.until")
             unknown_until = sorted(set(until) - {"field", "equals"})
@@ -524,12 +583,10 @@ def validate_spec(
                 raise WorkflowError(f"node {node_id}.until requires field and equals")
             _id(until.get("field"), f"node {node_id}.until.field")
             check = _validate_agent(
-                node.get("check"), label=f"node {node_id}.check", profiles=profiles,
-                ceilings=ceilings, template=True,
+                node.get("check"), label=f"node {node_id}.check", profiles=profiles, template=True,
             )
             fix = _validate_agent(
-                node.get("fix"), label=f"node {node_id}.fix", profiles=profiles,
-                ceilings=ceilings, template=True,
+                node.get("fix"), label=f"node {node_id}.fix", profiles=profiles, template=True,
             )
             if until["field"] not in check["outputs"]:
                 raise WorkflowError(f"node {node_id}.until field is not a check output")
@@ -552,7 +609,9 @@ def validate_spec(
             if "when" in node:
                 _validate_condition(node["when"], f"node {node_id}.when")
             _string_list(node.get("needs", []), f"node {node_id}.needs", ids=True)
-            worst_physical += iterations * 2 - 1
+            worst_physical += iterations * (
+                _agent_attempts(check) + _agent_attempts(fix)
+            )
         elif kind in {"map", "pipeline"}:
             _unknown(node, MAP_KEYS if kind == "map" else PIPELINE_KEYS, f"node {node_id}")
             _string_list(node.get("needs", []), f"node {node_id}.needs", ids=True)
@@ -565,20 +624,23 @@ def validate_spec(
             templates = [node.get("task")] if kind == "map" else node.get("stages")
             if not isinstance(templates, list) or not templates:
                 raise WorkflowError(f"node {node_id} requires at least one agent template")
+            validated_templates = []
             for template_index, template in enumerate(templates):
                 agent = _validate_agent(
                     template,
                     label=f"node {node_id}.template[{template_index}]",
                     profiles=profiles,
-                    ceilings=ceilings,
                     template=True,
                 )
+                validated_templates.append(agent)
                 workspace = agent.get("workspace", {"kind": "scratch"})
                 if max_items > 1 and agent["mode"] == "write" and workspace["kind"] == "dir":
                     raise WorkflowError(f"node {node_id} has concurrent dynamic writers in one directory")
             if "when" in node:
                 _validate_condition(node["when"], f"node {node_id}.when")
-            worst_physical += max_items * len(templates)
+            worst_physical += max_items * sum(
+                _agent_attempts(template) for template in validated_templates
+            )
         else:
             raise WorkflowError(f"node {node_id}.kind must be task, loop, map, or pipeline")
         by_id[node_id] = node
@@ -675,9 +737,11 @@ def validate_spec(
                     and expression in {"item", "index", "previous"}
                 ) or (node["kind"] == "loop" and expression == "previous"):
                     continue
+                if expression == "args":
+                    continue
                 if expression.startswith("args."):
                     argument = expression[5:]
-                    if argument not in inputs:
+                    if inputs and argument not in inputs:
                         raise WorkflowError(f"prompt uses unknown input {argument}")
                     continue
                 match = REF_RE.fullmatch(f"${{{expression}}}")
@@ -771,18 +835,29 @@ def validate_spec(
                     f"concurrent writers {left_id} and {right_id} share {left_ws['path']}"
                 )
 
-    if _redact(root) != root:
-        raise WorkflowError("workflow spec contains sensitive material; use worker environment secrets")
     return json.loads(_exact_json(root))
 
 
-def _bind_arguments(spec: dict[str, Any], arguments: object | None) -> dict[str, Any]:
-    values = _mapping(arguments or {}, "arguments")
+def _bound_literal(value: str) -> str:
+    encoded = base64.urlsafe_b64encode(value.encode()).decode().rstrip("=")
+    return f"\x1euc:{encoded}\x1f"
+
+
+def _restore_bound_literal(encoded: str) -> str:
+    padded = encoded + "=" * (-len(encoded) % 4)
+    try:
+        return base64.b64decode(padded, altchars=b"-_", validate=True).decode()
+    except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
+        raise WorkflowError("malformed bound workflow literal") from exc
+
+
+def _bind_arguments(spec: dict[str, Any], arguments: object = ARGUMENTS_UNSET) -> dict[str, Any]:
+    argument_value = arguments
     definitions = spec.get("inputs", {})
-    unknown = sorted(set(values) - set(definitions))
-    if unknown:
-        raise WorkflowError(f"unknown workflow argument(s): {', '.join(unknown)}")
-    bound_values = {}
+    values = _mapping(argument_value, "arguments") if definitions and arguments is not ARGUMENTS_UNSET else (
+        argument_value if isinstance(argument_value, dict) else {}
+    )
+    bound_values = dict(values)
     for name, definition in definitions.items():
         if name in values:
             value = values[name]
@@ -796,16 +871,20 @@ def _bind_arguments(spec: dict[str, Any], arguments: object | None) -> dict[str,
             raise WorkflowError(f"workflow argument {name} does not match {definition['type']}")
         bound_values[name] = value
 
-    if _redact(bound_values) != bound_values:
-        raise WorkflowError("workflow arguments contain sensitive material; use worker environment secrets")
-
-    def replace(text: str) -> str:
+    def replace(text: str, *, opaque: bool = False) -> str:
         def render(match: re.Match[str]) -> str:
             name = match.group(1)
-            if name not in bound_values:
+            if name is None:
+                if arguments is ARGUMENTS_UNSET:
+                    replacement = "undefined"
+                    return _bound_literal(replacement) if opaque else replacement
+                value = argument_value
+            elif name not in bound_values:
                 raise WorkflowError(f"workflow argument {name} has no value")
-            value = bound_values[name]
-            return value if isinstance(value, str) else canonical_json(value)
+            else:
+                value = bound_values[name]
+            replacement = value if isinstance(value, str) else _exact_json(value)
+            return _bound_literal(replacement) if opaque else replacement
 
         return ARG_REF_RE.sub(render, text)
 
@@ -822,19 +901,86 @@ def _bind_arguments(spec: dict[str, Any], arguments: object | None) -> dict[str,
             else node["stages"]
         )
         for template in templates:
-            for match in ARG_REF_RE.finditer(template["prompt"]):
-                if match.group(1) not in bound_values:
-                    raise WorkflowError(f"workflow argument {match.group(1)} has no value")
-    if bound_values:
-        bound["_arguments"] = bound_values
+            if BOUND_LITERAL_RE.search(template["prompt"]):
+                raise WorkflowError("workflow prompt contains a reserved bound literal")
+            template["prompt"] = replace(template["prompt"], opaque=True)
     bound.pop("inputs", None)
     return bound
+
+
+def _projection(spec: dict[str, Any]) -> dict[str, int]:
+    physical = runtime_seconds = tokens = 0
+    for node in spec["nodes"]:
+        kind = node["kind"]
+        if kind == "task":
+            agents = [(node, 1)]
+        elif kind == "loop":
+            iterations = int(node["max_iterations"])
+            agents = [(node["check"], iterations), (node["fix"], iterations)]
+        elif kind == "map":
+            agents = [(node["task"], int(node["max_items"]))]
+        else:
+            agents = [(stage, int(node["max_items"])) for stage in node["stages"]]
+        for agent, count in agents:
+            attempts = count * _agent_attempts(agent)
+            physical += attempts
+            runtime_seconds += attempts * int(agent["max_runtime_seconds"])
+            tokens += attempts * int(agent.get("max_tokens", 200_000))
+    return {
+        "physical_nodes": physical,
+        "max_runtime_seconds": runtime_seconds,
+        "max_tokens": tokens,
+    }
+
+
+def _spec_advisories(
+    spec: dict[str, Any], *, show_large_workflow_warning: bool = False
+) -> list[dict[str, Any]]:
+    projection = _projection(spec)
+    advisories: list[dict[str, Any]] = []
+    if show_large_workflow_warning:
+        maximum = (
+            SIZE_GUIDELINES[str(spec["size_guideline"])].get("maximum_exclusive")
+            if "size_guideline" in spec
+            else DEFAULT_LARGE_WORKFLOW_AGENT_WARNING
+        )
+        threshold_reached = (
+            projection["physical_nodes"] >= maximum
+            if "size_guideline" in spec
+            else projection["physical_nodes"] > maximum
+        ) if maximum is not None else False
+        if threshold_reached:
+            advisories.append(
+                {
+                    "kind": "graph_size",
+                    "projected_physical_nodes": projection["physical_nodes"],
+                    "size_guideline_maximum_exclusive": maximum,
+                }
+            )
+    elapsed = int(spec["budget"]["max_elapsed_seconds"])
+    if projection["max_runtime_seconds"] > elapsed:
+        advisories.append(
+            {
+                "kind": "elapsed_estimate",
+                "projected_max_runtime_seconds": projection["max_runtime_seconds"],
+                "advisory_seconds": elapsed,
+            }
+        )
+    if show_large_workflow_warning and projection["max_tokens"] > LARGE_WORKFLOW_TOKEN_WARNING:
+        advisories.append(
+            {
+                "kind": "token_projection",
+                "projected_tokens": projection["max_tokens"],
+                "advisory_tokens": LARGE_WORKFLOW_TOKEN_WARNING,
+            }
+        )
+    return advisories
 
 
 def preview_workflow(
     spec: object,
     *,
-    arguments: object | None = None,
+    arguments: object = ARGUMENTS_UNSET,
     profiles: set[str] | None = None,
     ceilings: dict[str, int] | None = None,
 ) -> dict[str, Any]:
@@ -851,6 +997,8 @@ def preview_workflow(
         "size_guideline": size_guideline,
         "agent_guideline": SIZE_GUIDELINES[size_guideline],
         "budget": validated["budget"],
+        "projection": _projection(validated),
+        "advisories": _spec_advisories(validated),
         "plan": [
             {
                 "id": node["id"],
@@ -875,17 +1023,92 @@ def preview_workflow(
     }
 
 
-def _saved_workflow_path(name: str) -> Path:
+def _repository_root(start: Path | None = None) -> Path:
+    current = (start or Path.cwd()).resolve()
+    for directory in (current, *current.parents):
+        marker = directory / ".git"
+        if marker.exists() or marker.is_symlink():
+            return directory
+    return current
+
+
+def _project_workflow_directories() -> list[Path]:
+    current = Path.cwd().resolve()
+    root = _repository_root(current)
+    result: list[Path] = []
+    while True:
+        hermes = current / ".hermes"
+        workflows = hermes / "ultracode-workflows"
+        if workflows.exists() or workflows.is_symlink() or hermes.is_symlink():
+            result.append(workflows)
+        if current == root:
+            return result
+        current = current.parent
+
+
+def _saved_workflow_directories(scope: str) -> list[Path]:
+    if scope == "project":
+        return _project_workflow_directories()
+    if scope == "personal":
+        return [get_hermes_home() / "ultracode" / "workflows"]
+    raise WorkflowError("saved workflow scope must be project or personal")
+
+
+def _open_saved_workflow_directory(directory: Path, *, scope: str, create: bool) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    if scope == "personal":
+        if create:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return os.open(directory, flags)
+
+    current_fd = os.open(directory.parent.parent, flags)
+    try:
+        for component in (".hermes", "ultracode-workflows"):
+            if create:
+                try:
+                    os.mkdir(component, mode=0o700, dir_fd=current_fd)
+                except FileExistsError:
+                    pass
+            next_fd = os.open(
+                component,
+                flags | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=current_fd,
+            )
+            os.close(current_fd)
+            current_fd = next_fd
+        return current_fd
+    except FileNotFoundError:
+        os.close(current_fd)
+        raise
+    except OSError as exc:
+        os.close(current_fd)
+        raise WorkflowError("saved workflow project path contains a symlink or is unsafe") from exc
+
+
+def _saved_workflow_path(name: str, scope: str = "personal") -> Path:
     if not isinstance(name, str) or not SAVE_NAME_RE.fullmatch(name):
         raise WorkflowError(f"saved workflow name must match {SAVE_NAME_RE.pattern}")
-    home = get_hermes_home()
-    return home / "ultracode" / "workflows" / f"{name}.json"
+    if scope == "project":
+        directories = _project_workflow_directories()
+        directory = directories[0] if directories else _repository_root() / ".hermes" / "ultracode-workflows"
+        return directory / f"{name}.json"
+    if scope == "personal":
+        return get_hermes_home() / "ultracode" / "workflows" / f"{name}.json"
+    raise WorkflowError("saved workflow scope must be project or personal")
+
+
+def _saved_workflow_scopes(scope: str | None) -> tuple[str, ...]:
+    if scope is None:
+        return ("project", "personal")
+    _saved_workflow_path("scope-check", scope)
+    return (scope,)
 
 
 def save_workflow(
     name: str,
     spec: object,
     *,
+    scope: str = "personal",
     profiles: set[str] | None = None,
     ceilings: dict[str, int] | None = None,
 ) -> dict[str, Any]:
@@ -893,32 +1116,30 @@ def save_workflow(
     payload = {
         "schema": SCHEMA_VERSION,
         "name": name,
+        "scope": scope,
         "saved_at": int(time.time()),
         "spec_digest": digest(validated),
         "spec": validated,
     }
-    path = _saved_workflow_path(name)
+    path = _saved_workflow_path(name, scope)
     directory = path.parent
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = directory.lstat()
-    if (
-        not stat.S_ISDIR(info.st_mode)
-        or directory.is_symlink()
-        or info.st_uid != os.geteuid()
-        or stat.S_IMODE(info.st_mode) & 0o077
-    ):
-        raise WorkflowError("saved workflow directory must be an owned private directory")
-    dir_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    dir_fd = _open_saved_workflow_directory(directory, scope=scope, create=True)
     temporary_name = f".{name}.{secrets.token_hex(16)}.tmp"
     temporary_fd: int | None = None
     try:
+        try:
+            target_info = os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            target_info = None
+        if target_info is not None and stat.S_ISLNK(target_info.st_mode):
+            raise WorkflowError("saved workflow target is a symlink")
         temporary_fd = os.open(
             temporary_name,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
             0o600,
             dir_fd=dir_fd,
         )
-        encoded = (canonical_json(payload) + "\n").encode()
+        encoded = (_exact_json(payload) + "\n").encode()
         with os.fdopen(temporary_fd, "wb", closefd=True) as handle:
             temporary_fd = None
             handle.write(encoded)
@@ -934,23 +1155,25 @@ def save_workflow(
         except FileNotFoundError:
             pass
         os.close(dir_fd)
-    return {"name": name, "path": str(path), "spec_digest": payload["spec_digest"]}
+    return {
+        "name": name,
+        "scope": scope,
+        "path": str(path),
+        "spec_digest": payload["spec_digest"],
+    }
 
 
-def _read_saved_workflow_file(path: Path) -> str:
+def _read_saved_workflow_file(path: Path, *, private: bool = True) -> str:
     directory_fd: int | None = None
     file_fd: int | None = None
     try:
-        directory_fd = os.open(
+        directory_fd = _open_saved_workflow_directory(
             path.parent,
-            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+            scope="personal" if private else "project",
+            create=False,
         )
         directory_info = os.fstat(directory_fd)
-        if (
-            not stat.S_ISDIR(directory_info.st_mode)
-            or directory_info.st_uid != os.geteuid()
-            or stat.S_IMODE(directory_info.st_mode) & 0o077
-        ):
+        if not stat.S_ISDIR(directory_info.st_mode):
             raise WorkflowError("saved workflow path is unsafe")
         file_fd = os.open(
             path.name,
@@ -958,12 +1181,7 @@ def _read_saved_workflow_file(path: Path) -> str:
             dir_fd=directory_fd,
         )
         file_info = os.fstat(file_fd)
-        if (
-            not stat.S_ISREG(file_info.st_mode)
-            or file_info.st_nlink != 1
-            or file_info.st_uid != os.geteuid()
-            or stat.S_IMODE(file_info.st_mode) & 0o077
-        ):
+        if not stat.S_ISREG(file_info.st_mode):
             raise WorkflowError("saved workflow path is unsafe")
         with os.fdopen(file_fd, encoding="utf-8", closefd=True) as handle:
             file_fd = None
@@ -979,50 +1197,68 @@ def _read_saved_workflow_file(path: Path) -> str:
             os.close(directory_fd)
 
 
-def load_workflow(name: str) -> dict[str, Any]:
-    path = _saved_workflow_path(name)
-    try:
-        payload = json.loads(_read_saved_workflow_file(path))
-    except FileNotFoundError as exc:
-        raise WorkflowError(f"saved workflow does not exist: {name}") from exc
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise WorkflowError(f"saved workflow is corrupt: {name}") from exc
-    if (
-        not isinstance(payload, dict)
-        or payload.get("name") != name
-        or payload.get("schema") != SCHEMA_VERSION
-        or digest(payload.get("spec")) != payload.get("spec_digest")
-    ):
-        raise WorkflowError(f"saved workflow digest mismatch: {name}")
-    return payload
-
-
-def list_saved_workflows() -> list[dict[str, Any]]:
-    directory = _saved_workflow_path("index").parent
-    try:
-        directory_info = directory.lstat()
-    except FileNotFoundError:
-        return []
-    if (
-        not stat.S_ISDIR(directory_info.st_mode)
-        or directory.is_symlink()
-        or directory_info.st_uid != os.geteuid()
-        or stat.S_IMODE(directory_info.st_mode) & 0o077
-    ):
-        return []
-    result = []
-    for path in sorted(directory.glob("*.json")):
-        try:
-            payload = json.loads(_read_saved_workflow_file(path))
+def load_workflow(name: str, *, scope: str | None = None) -> dict[str, Any]:
+    for candidate_scope in _saved_workflow_scopes(scope):
+        for directory in _saved_workflow_directories(candidate_scope):
+            path = directory / f"{name}.json"
+            try:
+                payload = json.loads(
+                    _read_saved_workflow_file(path, private=candidate_scope == "personal")
+                )
+            except FileNotFoundError:
+                continue
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise WorkflowError(f"saved workflow is corrupt: {name}") from exc
             if (
-                isinstance(payload, dict)
-                and payload.get("name") == path.stem
-                and payload.get("schema") == SCHEMA_VERSION
-                and digest(payload.get("spec")) == payload.get("spec_digest")
+                not isinstance(payload, dict)
+                or payload.get("name") != name
+                or payload.get("schema") != SCHEMA_VERSION
+                or digest(payload.get("spec")) != payload.get("spec_digest")
             ):
-                result.append({key: payload.get(key) for key in ("name", "saved_at", "spec_digest")})
-        except (WorkflowError, json.JSONDecodeError, UnicodeDecodeError):
-            continue
+                raise WorkflowError(f"saved workflow digest mismatch: {name}")
+            payload["scope"] = candidate_scope
+            return payload
+    raise WorkflowError(f"saved workflow does not exist: {name}")
+
+
+def list_saved_workflows(*, scope: str | None = None) -> list[dict[str, Any]]:
+    result = []
+    seen: set[str] = set()
+    for candidate_scope in _saved_workflow_scopes(scope):
+        for directory in _saved_workflow_directories(candidate_scope):
+            try:
+                directory_fd = _open_saved_workflow_directory(
+                    directory, scope=candidate_scope, create=False
+                )
+            except (FileNotFoundError, WorkflowError):
+                continue
+            try:
+                names = sorted(os.listdir(directory_fd))
+            finally:
+                os.close(directory_fd)
+            for filename in names:
+                path = directory / filename
+                if path.suffix != ".json" or path.stem in seen:
+                    continue
+                try:
+                    payload = json.loads(
+                        _read_saved_workflow_file(path, private=candidate_scope == "personal")
+                    )
+                    if (
+                        isinstance(payload, dict)
+                        and payload.get("name") == path.stem
+                        and payload.get("schema") == SCHEMA_VERSION
+                        and digest(payload.get("spec")) == payload.get("spec_digest")
+                    ):
+                        result.append(
+                            {
+                                **{key: payload.get(key) for key in ("name", "saved_at", "spec_digest")},
+                                "scope": candidate_scope,
+                            }
+                        )
+                        seen.add(path.stem)
+                except (WorkflowError, json.JSONDecodeError, UnicodeDecodeError):
+                    continue
     return result
 
 
@@ -1055,17 +1291,42 @@ def workflow_lock(workflow_id: str, *, board: str | None = None):
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def _validate_uc_event_schema(conn) -> None:
-    required = {
-        "tasks": {"id", "status", "body", "idempotency_key"},
-        "task_runs": {"id", "task_id", "metadata", "status"},
-        "task_events": {"id", "task_id", "run_id", "kind", "payload"},
-    }
-    for table, columns in required.items():
-        actual = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
-        missing = columns - actual
-        if missing:
-            raise WorkflowError(f"Kanban schema drift in {table}: missing {sorted(missing)}")
+def _ensure_uc_event_schema(conn) -> None:
+    kb = _kanban()
+    with kb.write_txn(conn):
+        conn.execute(
+            f"CREATE TABLE IF NOT EXISTS {UC_EVENT_TABLE} ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, "
+            "run_id INTEGER, kind TEXT NOT NULL, payload TEXT NOT NULL, "
+            "created_at INTEGER NOT NULL)"
+        )
+        conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_{UC_EVENT_TABLE}_task_id "
+            f"ON {UC_EVENT_TABLE}(task_id, id)"
+        )
+
+
+def _list_uc_events(conn, task_id: str) -> list[Any]:
+    kb = _kanban()
+    _ensure_uc_event_schema(conn)
+    legacy = [event for event in kb.list_events(conn, task_id) if event.kind.startswith("uc_")]
+    rows = conn.execute(
+        f"SELECT id, task_id, run_id, kind, payload, created_at "
+        f"FROM {UC_EVENT_TABLE} WHERE task_id=? ORDER BY id",
+        (task_id,),
+    ).fetchall()
+    current = [
+        UCEvent(
+            id=UC_EVENT_ID_BASE + int(row["id"]),
+            task_id=row["task_id"],
+            run_id=row["run_id"],
+            kind=row["kind"],
+            payload=json.loads(row["payload"]),
+            created_at=int(row["created_at"]),
+        )
+        for row in rows
+    ]
+    return sorted([*legacy, *current], key=lambda event: (int(event.created_at), int(event.id)))
 
 
 def _append_uc_event(
@@ -1077,9 +1338,13 @@ def _append_uc_event(
     run_id: int | None = None,
 ) -> None:
     kb = _kanban()
-    _validate_uc_event_schema(conn)
+    _ensure_uc_event_schema(conn)
     with kb.write_txn(conn):
-        kb._append_event(conn, task_id, kind, _redact(payload), run_id=run_id)
+        conn.execute(
+            f"INSERT INTO {UC_EVENT_TABLE}(task_id, run_id, kind, payload, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (task_id, run_id, kind, canonical_json(_redact(payload)), int(time.time())),
+        )
 
 
 def _event_payload(event) -> dict[str, Any]:
@@ -1129,6 +1394,34 @@ def _usage_view(events) -> dict[str, Any]:
         "estimated_tokens": estimated,
         "by_node": by_node,
     }
+
+
+def _status_advisories(
+    spec: dict[str, Any], rows, events, elapsed_seconds: int
+) -> list[dict[str, Any]]:
+    advisories = _spec_advisories(spec)
+    elapsed_limit = int(spec["budget"]["max_elapsed_seconds"])
+    if elapsed_seconds >= elapsed_limit:
+        advisories.append(
+            {
+                "kind": "elapsed",
+                "elapsed_seconds": elapsed_seconds,
+                "advisory_seconds": elapsed_limit,
+            }
+        )
+    for row in rows:
+        maximum = _packet(row).get("execution", {}).get("max_tokens")
+        used = _task_token_usage(events, row["id"])
+        if isinstance(maximum, int) and used >= maximum:
+            advisories.append(
+                {
+                    "kind": "token_usage",
+                    "task_id": row["id"],
+                    "effective_tokens": used,
+                    "advisory_tokens": maximum,
+                }
+            )
+    return advisories
 
 
 def _task_token_usage(events, task_id: str) -> int:
@@ -1199,7 +1492,7 @@ def _load_root(conn, workflow_id: str):
         spec = json.loads(root.body or "")
     except json.JSONDecodeError as exc:
         raise WorkflowError(f"workflow {workflow_id} root spec is corrupt") from exc
-    events = kb.list_events(conn, workflow_id)
+    events = _list_uc_events(conn, workflow_id)
     created = next((event for event in events if event.kind == "uc_created"), None)
     if created is None:
         raise WorkflowError(f"task {workflow_id} is not an Ultracode workflow")
@@ -1209,25 +1502,85 @@ def _load_root(conn, workflow_id: str):
     return root, spec, events
 
 
+def _resume_invalidated_task_ids(events) -> set[str]:
+    invalidated: set[str] = set()
+    for event in events:
+        if event.kind != "uc_resume_invalidated":
+            continue
+        task_ids = _event_payload(event).get("task_ids", [])
+        if isinstance(task_ids, list):
+            invalidated.update(task_id for task_id in task_ids if isinstance(task_id, str))
+    return invalidated
+
+
 def _managed_rows(conn, workflow_id: str):
-    rows = conn.execute(
-        # ponytail: bounded to <=1000 cards and indexed by task_id; switch to a
-        # window query only if measured reconciliation time warrants it.
-        "SELECT t.id, t.status, t.assignee, t.body, r.id AS run_id, r.metadata AS metadata, "
-        "r.summary AS summary, "
-        "t.idempotency_key, t.current_run_id, t.max_runtime_seconds, t.created_at "
-        "FROM tasks t LEFT JOIN task_runs r ON r.id = ("
-        "SELECT MAX(r2.id) FROM task_runs r2 WHERE r2.task_id=t.id) "
-        "WHERE t.idempotency_key LIKE ?",
-        (f"ultracode:{workflow_id}:%",),
-    ).fetchall()
     kb = _kanban()
+    prefix = f"ultracode:{workflow_id}:"
+    rows: list[dict[str, Any]] = []
+    for task in kb.list_tasks(conn, include_archived=True):
+        if not isinstance(task.idempotency_key, str) or not task.idempotency_key.startswith(prefix):
+            continue
+        run = kb.latest_run(conn, task.id)
+        rows.append(
+            {
+                "id": task.id,
+                "status": task.status,
+                "assignee": task.assignee,
+                "body": task.body,
+                "run_id": run.id if run is not None else None,
+                "metadata": run.metadata if run is not None else None,
+                "summary": run.summary if run is not None else None,
+                "result": task.result,
+                "idempotency_key": task.idempotency_key,
+                "current_run_id": task.current_run_id,
+                "max_runtime_seconds": task.max_runtime_seconds,
+                "created_at": task.created_at,
+                "completed_at": task.completed_at,
+                "run_ended_at": run.ended_at if run is not None else None,
+            }
+        )
+    events = _list_uc_events(conn, workflow_id)
+    invalidated = _resume_invalidated_task_ids(events)
+    rows = [row for row in rows if row["id"] not in invalidated]
     event_order = {
         _event_payload(event).get("task_id"): event.id
-        for event in kb.list_events(conn, workflow_id)
+        for event in events
         if event.kind == "uc_node_materialized"
     }
     return sorted(rows, key=lambda row: (event_order.get(row["id"], 0), row["id"]))
+
+
+def _reserved_agent_launches(conn, workflow_id: str, events=None) -> int:
+    kb = _kanban()
+    prefix = f"ultracode:{workflow_id}:"
+    reserved = 0
+    for task in kb.list_tasks(conn, include_archived=True):
+        if not isinstance(task.idempotency_key, str) or not task.idempotency_key.startswith(prefix):
+            continue
+        try:
+            packet = json.loads(task.body or "")
+            reserved += int(packet.get("execution", {}).get("reserved_launches", 1))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            reserved += 1
+    reserved += sum(
+        int(_event_payload(event).get("count", 1))
+        for event in (events or _list_uc_events(conn, workflow_id))
+        if event.kind == "uc_launch_reserved"
+    )
+    return reserved
+
+
+def _require_launch_capacity(
+    conn,
+    workflow_id: str,
+    spec: dict[str, Any],
+    count: int,
+    *,
+    events=None,
+) -> None:
+    limit = min(int(spec["budget"]["max_physical_nodes"]), ABSOLUTE_CEILINGS["max_physical_nodes"])
+    if _reserved_agent_launches(conn, workflow_id, events) + count > limit:
+        raise BudgetExhausted(f"workflow agent launch limit {limit} would be exceeded")
 
 
 def _packet(row) -> dict[str, Any]:
@@ -1390,36 +1743,14 @@ def _adopt_structured_cli_completion(conn, row, workflow_id: str) -> bool:
         max_depth=None,
         max_items=None,
     )
-    encoded = canonical_json(normalized)
-    original = row["metadata"]
-    completed_event = conn.execute(
-        "SELECT id, payload FROM task_events "
-        "WHERE task_id=? AND run_id=? AND kind='completed' ORDER BY id DESC LIMIT 1",
-        (row["id"], row["run_id"]),
-    ).fetchone()
-    encoded_event = None
-    if completed_event is not None:
-        try:
-            event_payload = json.loads(completed_event["payload"] or "")
-        except json.JSONDecodeError as exc:
-            raise WorkflowError("structured completion event payload is corrupt") from exc
-        if not isinstance(event_payload, dict):
-            raise WorkflowError("structured completion event payload is invalid")
-        encoded_event = canonical_json({**event_payload, "summary": safe_summary})
     kb = _kanban()
-    with kb.write_txn(conn):
-        changed = conn.execute(
-            "UPDATE task_runs SET summary=?, metadata=? "
-            "WHERE id=? AND task_id=? AND status='done' AND summary=? AND metadata=?",
-            (safe_summary, encoded, row["run_id"], row["id"], row["summary"], original),
-        ).rowcount
-        if changed and completed_event is not None:
-            event_changed = conn.execute(
-                "UPDATE task_events SET payload=? WHERE id=? AND payload=?",
-                (encoded_event, completed_event["id"], completed_event["payload"]),
-            ).rowcount
-            if event_changed != 1:
-                raise WorkflowError("structured completion event changed during adoption")
+    changed = kb.edit_completed_task_result(
+        conn,
+        row["id"],
+        result=row["result"],
+        summary=safe_summary,
+        metadata=normalized,
+    )
     if changed:
         _append_uc_event(
             conn,
@@ -1545,18 +1876,25 @@ def _by_logical(rows) -> dict[str, list[Any]]:
 
 
 def _skipped(events) -> set[str]:
-    return {
-        _event_payload(event).get("logical_node")
-        for event in events
-        if event.kind == "uc_node_skipped" and _event_payload(event).get("logical_node")
-    }
+    skipped: set[str] = set()
+    for event in events:
+        payload = _event_payload(event)
+        node_id = payload.get("logical_node")
+        if event.kind == "uc_node_skipped" and isinstance(node_id, str):
+            skipped.add(node_id)
+        elif event.kind == "uc_resume_invalidated":
+            skipped.difference_update(
+                item for item in payload.get("logical_nodes", []) if isinstance(item, str)
+            )
+    return skipped
 
 
 def _terminal_event(events) -> dict[str, Any] | None:
     terminal = None
     for event in events:
         if event.kind == "uc_terminal":
-            terminal = _event_payload(event)
+            terminal = dict(_event_payload(event))
+            terminal["at"] = event.created_at
         elif event.kind == "uc_terminal_recovered":
             terminal = None
     return terminal
@@ -1575,15 +1913,52 @@ def _recoverable_completion_terminal(terminal: dict[str, Any] | None) -> bool:
 
 
 def _loop_passed(events) -> set[str]:
-    return {
-        _event_payload(event).get("logical_node")
-        for event in events
-        if event.kind == "uc_loop_passed" and _event_payload(event).get("logical_node")
-    }
+    passed: set[str] = set()
+    for event in events:
+        payload = _event_payload(event)
+        node_id = payload.get("logical_node")
+        if event.kind == "uc_loop_passed" and isinstance(node_id, str):
+            passed.add(node_id)
+        elif event.kind == "uc_resume_invalidated":
+            passed.difference_update(
+                item for item in payload.get("logical_nodes", []) if isinstance(item, str)
+            )
+    return passed
+
+
+def _loop_no_progress_rounds(events, node_id: str) -> list[dict[str, Any]]:
+    rounds: list[dict[str, Any]] = []
+    for event in events:
+        payload = _event_payload(event)
+        if event.kind == "uc_loop_no_progress_round" and payload.get("logical_node") == node_id:
+            rounds.append(payload)
+        elif event.kind == "uc_resume_invalidated" and node_id in payload.get(
+            "logical_nodes", []
+        ):
+            rounds.clear()
+    return rounds
+
+
+def _dynamic_done_nodes(events) -> set[str]:
+    completed: set[str] = set()
+    for event in events:
+        payload = _event_payload(event)
+        node_id = payload.get("logical_node")
+        if event.kind == "uc_dynamic_done" and isinstance(node_id, str):
+            completed.add(node_id)
+        elif event.kind == "uc_resume_invalidated":
+            completed.difference_update(
+                item for item in payload.get("logical_nodes", []) if isinstance(item, str)
+            )
+    return completed
 
 
 def _dynamic_result(events, node_id: str) -> dict[str, Any] | None:
     for event in reversed(events or []):
+        if event.kind == "uc_resume_invalidated" and node_id in _event_payload(event).get(
+            "logical_nodes", []
+        ):
+            return None
         if event.kind == "uc_dynamic_done":
             payload = _event_payload(event)
             if payload.get("logical_node") == node_id:
@@ -1655,6 +2030,7 @@ def _stopped_nodes(events) -> set[str | None]:
 
 def _pending_control(events) -> str | None:
     pending_stops: set[str | None] = set()
+    pending_restarts: set[str] = set()
     cancel_pending = False
     for event in events:
         payload = _event_payload(event)
@@ -1662,8 +2038,11 @@ def _pending_control(events) -> str | None:
         scope = node_id if isinstance(node_id, str) else None
         if event.kind == "uc_stop_pending":
             pending_stops.add(scope)
+        elif event.kind == "uc_restart_pending" and isinstance(payload.get("task_id"), str):
+            pending_restarts.add(payload["task_id"])
         elif event.kind == "uc_cancel_pending":
             cancel_pending = True
+
         elif event.kind == "uc_stopped":
             if scope is None:
                 pending_stops.clear()
@@ -1671,10 +2050,47 @@ def _pending_control(events) -> str | None:
                 pending_stops.discard(scope)
         elif event.kind == "uc_terminal":
             pending_stops.clear()
+            pending_restarts.clear()
             cancel_pending = False
+        elif event.kind == "uc_attempt_restarted" and isinstance(payload.get("task_id"), str):
+            pending_restarts.discard(payload["task_id"])
     if cancel_pending:
         return "CANCEL_PENDING"
+    if pending_restarts:
+        return "RESTART_PENDING"
     return "STOP_PENDING" if pending_stops else None
+
+
+def _pending_control_request(events) -> tuple[str, str | None] | None:
+    pending_stops: set[str | None] = set()
+    pending_restarts: set[str] = set()
+    cancel_pending = False
+    for event in events:
+        payload = _event_payload(event)
+        node_id = payload.get("logical_node")
+        scope = node_id if isinstance(node_id, str) else None
+        if event.kind == "uc_stop_pending":
+            pending_stops.add(scope)
+        elif event.kind == "uc_restart_pending" and isinstance(payload.get("task_id"), str):
+            pending_restarts.add(payload["task_id"])
+        elif event.kind == "uc_cancel_pending":
+            cancel_pending = True
+        elif event.kind == "uc_stopped":
+            pending_stops.clear() if scope is None else pending_stops.discard(scope)
+        elif event.kind == "uc_attempt_restarted" and isinstance(payload.get("task_id"), str):
+            pending_restarts.discard(payload["task_id"])
+        elif event.kind == "uc_terminal":
+            pending_stops.clear()
+            pending_restarts.clear()
+            cancel_pending = False
+    if cancel_pending:
+        return "cancel", None
+    if pending_restarts:
+        return "restart", sorted(pending_restarts)[0]
+    if pending_stops:
+        scope = sorted(pending_stops, key=lambda value: "" if value is None else value)[0]
+        return "stop", scope
+    return None
 
 
 def _cancellation_requested(events) -> bool:
@@ -1730,12 +2146,9 @@ def _result_view(rows_by_logical: dict[str, list[Any]], events=None) -> dict[str
             "output_digest": uc.get("output_digest"),
             "artifact_digests": uc.get("artifact_digests", {}),
         }
-    for event in events or []:
-        if event.kind != "uc_dynamic_done":
-            continue
-        payload = _event_payload(event)
-        node_id = payload.get("logical_node")
-        if isinstance(node_id, str):
+    for node_id in _dynamic_done_nodes(events or []):
+        payload = _dynamic_result(events, node_id)
+        if payload is not None:
             outputs = payload.get("outputs", {})
             results[node_id] = {
                 "task_id": None,
@@ -1833,7 +2246,7 @@ def _append_reconcile_error(conn, workflow_id: str, exc: WorkflowError, *, node_
         payload["logical_node"] = node_id
     if any(
         event.kind == "uc_reconcile_error" and _event_payload(event) == payload
-        for event in _kanban().list_events(conn, workflow_id)
+        for event in _list_uc_events(conn, workflow_id)
     ):
         return
     _append_uc_event(conn, workflow_id, "uc_reconcile_error", payload)
@@ -1889,10 +2302,12 @@ def _resolve_prompt(
     rows_by_logical: dict[str, list[Any]],
     events=None,
     *,
-    arguments: dict[str, Any] | None = None,
+    arguments: object | None = None,
     dynamic_values: dict[str, str] | None = None,
 ) -> str:
     def replace(match: re.Match[str]) -> str:
+        if match.group(2) is not None:
+            return _restore_bound_literal(match.group(2))
         if match.group(1) == "request":
             return request
         node_ref = REF_RE.fullmatch(match.group(0))
@@ -1900,19 +2315,22 @@ def _resolve_prompt(
             source, field = node_ref.groups()
             outputs = _required_node_outputs(rows_by_logical, source, field, events)
             value = outputs[field]
-            return value if isinstance(value, str) else canonical_json(value)
+            return value if isinstance(value, str) else _exact_json(value)
         argument_ref = ARG_REF_RE.fullmatch(match.group(0))
         if argument_ref is not None:
             name = argument_ref.group(1)
-            if arguments is None or name not in arguments:
+            if name is None:
+                value = {} if arguments is None else arguments
+            elif not isinstance(arguments, dict) or name not in arguments:
                 raise WorkflowError(f"workflow argument {name} has no value")
-            value = arguments[name]
-            return value if isinstance(value, str) else canonical_json(value)
+            else:
+                value = arguments[name]
+            return value if isinstance(value, str) else _exact_json(value)
         if dynamic_values is not None and match.group(1) in dynamic_values:
             return dynamic_values[match.group(1)]
         raise WorkflowError(f"unresolved prompt reference: {match.group(1)}")
 
-    return ANY_REF_RE.sub(replace, prompt)
+    return PROMPT_TOKEN_RE.sub(replace, prompt)
 
 
 def _allowed_tools(node: dict[str, Any]) -> list[str]:
@@ -1965,10 +2383,6 @@ def _materialize_task(
         )
     )
     max_context_chars = int(node.get("max_context_chars", 50_000))
-    if len(prompt) > max_context_chars:
-        raise BudgetExhausted(
-            f"node {node['id']} resolved context exceeds max_context_chars {max_context_chars}"
-        )
     input_data = {
         "spec_digest": digest(spec),
         "logical_node": node["id"],
@@ -1986,17 +2400,19 @@ def _materialize_task(
     }
     input_digest = digest(input_data)
     key = f"ultracode:{workflow_id}:{node['id']}:{iteration}:{input_digest}"
-    existing = conn.execute(
-        "SELECT id FROM tasks WHERE idempotency_key=? AND status!='archived' ORDER BY created_at DESC LIMIT 1",
-        (key,),
-    ).fetchone()
+    existing = next(
+        (
+            task
+            for task in kb.list_tasks(conn)
+            if task.idempotency_key == key
+        ),
+        None,
+    )
     if existing:
-        return existing["id"]
-    elapsed = max(0, int(time.time()) - int(root.created_at))
-    remaining = int(spec["budget"]["max_elapsed_seconds"]) - elapsed
-    if remaining <= 0:
-        raise BudgetExhausted("workflow elapsed budget exhausted")
-    runtime_cap = min(int(node["max_runtime_seconds"]), remaining)
+        return existing.id
+    reserved_launches = _agent_attempts(node)
+    _require_launch_capacity(conn, workflow_id, spec, reserved_launches, events=events)
+    runtime_cap = int(node["max_runtime_seconds"])
     packet = {
         "ultracode": {
             "workflow_id": workflow_id,
@@ -2017,6 +2433,7 @@ def _materialize_task(
         "dynamic_parent_outputs": dynamic_parent_outputs,
         "execution": {
             "allowed_tools": _allowed_tools(node),
+            "reserved_launches": reserved_launches,
             "max_context_chars": max_context_chars,
             "max_tokens": int(node.get("max_tokens", 200_000)),
             "context_digest": digest({"prompt": prompt, "parents": input_data["parent_outputs"]}),
@@ -2026,20 +2443,37 @@ def _materialize_task(
             "If ultracode_node is not exposed by the active model runtime, use "
             "kanban_complete(summary=..., metadata={'ultracode_submission': "
             "{'verdict': ..., 'outputs': {...}, 'artifacts': [...]}}) or "
-            "kanban_block(reason=..., kind=...); the plugin bridge owns the transition."
+            "kanban_block(reason=..., kind=...); the plugin bridge owns the transition. "
+            "If neither bridge is available, return only the equivalent JSON object with "
+            "verdict, summary, outputs, and artifacts; the app-server hook adopts it."
         ),
     }
-    estimated_input_tokens = max(1, (len(canonical_json(packet).encode()) + 3) // 4)
-    if estimated_input_tokens > packet["execution"]["max_tokens"]:
-        raise BudgetExhausted(
-            f"node {node['id']} estimated input exceeds max_tokens {packet['execution']['max_tokens']}"
-        )
+    estimated_input_tokens = max(1, (len(_exact_json(packet).encode()) + 3) // 4)
     packet["execution"]["estimated_input_tokens"] = estimated_input_tokens
+    advisories = []
+    if len(prompt) > max_context_chars:
+        advisories.append(
+            {
+                "kind": "context_size",
+                "observed_chars": len(prompt),
+                "advisory_chars": max_context_chars,
+            }
+        )
+    if estimated_input_tokens > packet["execution"]["max_tokens"]:
+        advisories.append(
+            {
+                "kind": "token_estimate",
+                "estimated_tokens": estimated_input_tokens,
+                "advisory_tokens": packet["execution"]["max_tokens"],
+            }
+        )
+    packet["execution"]["advisories"] = advisories
+    packet_json = _exact_json(packet)
     workspace = node.get("workspace", {"kind": "scratch"})
     task_id = kb.create_task(
         conn,
         title=f"[UC {workflow_id}] {physical}",
-        body=canonical_json(packet),
+        body=packet_json,
         assignee=node["profile"],
         parents=[row["id"] for row in parent_rows],
         created_by="gpt56-ultracode-runtime",
@@ -2112,7 +2546,7 @@ def _advance_loop(
             rows_by_logical,
             events,
             arguments=spec.get("_arguments", {}),
-            dynamic_values={"previous": canonical_json(previous)},
+            dynamic_values={"previous": _exact_json(previous)},
         )
         return agent
 
@@ -2155,6 +2589,7 @@ def _advance_loop(
                     "logical_node": node["id"],
                     "iteration": iteration,
                     "task_id": latest["id"],
+                    "completed_at": latest["completed_at"],
                     "output_digest": _metadata(latest).get("ultracode", {}).get("output_digest"),
                 },
             )
@@ -2203,12 +2638,9 @@ def _advance_loop(
         before = digest({"progress": check_outputs.get(progress_key)})
         after = digest({"progress": outputs.get(progress_key)})
     no_progress = artifact_identity_changed or before == after
-    prior_no_progress = [
-        _event_payload(event)
-        for event in _kanban().list_events(conn, workflow_id)
-        if event.kind == "uc_loop_no_progress_round"
-        and _event_payload(event).get("logical_node") == node["id"]
-    ]
+    prior_no_progress = _loop_no_progress_rounds(
+        _list_uc_events(conn, workflow_id), node["id"]
+    )
     if artifact_identity_changed or (
         no_progress and prior_no_progress and prior_no_progress[-1].get("iteration") == iteration - 1
     ):
@@ -2293,9 +2725,9 @@ def _dynamic_items(
 
 def _dynamic_values(*, item: Any, index: int, previous: dict[str, Any] | None) -> dict[str, str]:
     return {
-        "item": item if isinstance(item, str) else canonical_json(item),
+        "item": item if isinstance(item, str) else _exact_json(item),
         "index": str(index),
-        "previous": canonical_json(previous),
+        "previous": _exact_json(previous),
     }
 
 
@@ -2321,9 +2753,17 @@ def _dynamic_rows_by_physical(rows: list[Any]) -> dict[str, Any]:
 def _dynamic_failures(events, node_id: str) -> dict[int, dict[str, Any]]:
     failures = {}
     for event in events:
+        payload = _event_payload(event)
+        if event.kind == "uc_resume_invalidated":
+            invalidated = set(payload.get("task_ids", []))
+            failures = {
+                index: failure
+                for index, failure in failures.items()
+                if failure.get("task_id") not in invalidated
+            }
+            continue
         if event.kind != "uc_dynamic_item_failed":
             continue
-        payload = _event_payload(event)
         index = payload.get("index")
         if payload.get("logical_node") == node_id and isinstance(index, int):
             failures[index] = payload
@@ -2368,26 +2808,11 @@ def _record_dynamic_failure(
         return False
 
     kb = _kanban()
-    _validate_uc_event_schema(conn)
-    with kb.write_txn(conn):
-        archived = conn.execute(
-            "UPDATE tasks SET status = 'archived', "
-            "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL "
-            "WHERE id = ? AND status = 'blocked'",
-            (row["id"],),
-        )
-        if archived.rowcount != 1:
-            return False
-        run_id = kb._end_run(
-            conn,
-            row["id"],
-            outcome="reclaimed",
-            status="reclaimed",
-            summary="task archived with run still active",
-        )
-        kb._append_event(conn, row["id"], "archived", None, run_id=run_id)
-        kb._append_event(conn, workflow_id, "uc_dynamic_item_failed", payload)
-    kb.recompute_ready(conn)
+    current = kb.get_task(conn, row["id"])
+    if current is None or current.status != "blocked":
+        return False
+    kb.archive_task(conn, row["id"])
+    _append_uc_event(conn, workflow_id, "uc_dynamic_item_failed", payload)
     return True
 
 
@@ -2399,6 +2824,7 @@ def _finish_dynamic(
     items: list[Any],
     rows_by_physical: dict[str, Any],
     events,
+    completed_at: int | None = None,
 ) -> str:
     final_stage = len(node.get("stages", [])) - 1
     failures = _dynamic_failures(events, node["id"])
@@ -2461,6 +2887,7 @@ def _finish_dynamic(
             "logical_node": node["id"],
             "count": len(items),
             "verdict": aggregate_verdict,
+            "completed_at": completed_at if completed_at is not None else int(time.time()),
             "outputs": outputs,
             "output_digest": digest(outputs),
         },
@@ -2624,7 +3051,7 @@ def create_workflow(
 ) -> dict[str, Any]:
     validated = _bind_arguments(
         validate_spec(spec, profiles=profiles or discover_profiles(), ceilings=ceilings),
-        None,
+        ARGUMENTS_UNSET,
     )
     return _create_bound_workflow(validated, board=board)
 
@@ -2782,7 +3209,7 @@ def _create_bound_workflow(validated: dict[str, Any], *, board: str | None = Non
         workflow_id = kb.create_task(
             conn,
             title=f"[UC] {validated['name']}",
-            body=canonical_json(validated),
+            body=_exact_json(validated),
             assignee=None,
             created_by="gpt56-ultracode-runtime",
             initial_status="running",
@@ -2809,15 +3236,16 @@ def start_workflow(
     spec: object | None = None,
     *,
     saved_name: str | None = None,
+    saved_scope: str | None = None,
     approval_token: str,
-    arguments: object | None = None,
+    arguments: object = ARGUMENTS_UNSET,
     board: str | None = None,
     profiles: set[str] | None = None,
     ceilings: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     if (spec is None) == (saved_name is None):
         raise WorkflowError("start requires exactly one of spec or saved_name")
-    source = load_workflow(saved_name)["spec"] if saved_name else spec
+    source = load_workflow(saved_name, scope=saved_scope)["spec"] if saved_name else spec
     validated = validate_spec(source, profiles=profiles or discover_profiles(), ceilings=ceilings)
     bound = _bind_arguments(validated, arguments)
     if approval_token != digest(bound):
@@ -2839,6 +3267,39 @@ def watch_handoff(workflow_id: str, *, board: str | None = None) -> dict[str, An
 
 
 def status_workflow(workflow_id: str, *, board: str | None = None) -> dict[str, Any]:
+    for _ in range(2):
+        revision = _status_revision(workflow_id, board=board)
+        status = _status_workflow_unlocked(workflow_id, board=board)
+        if revision == _status_revision(workflow_id, board=board):
+            return status
+    return _status_workflow_unlocked(workflow_id, board=board)
+
+
+def _status_revision(workflow_id: str, *, board: str | None = None) -> tuple[Any, ...]:
+    kb = _kanban()
+    conn = kb.connect(board=board)
+    try:
+        events = _list_uc_events(conn, workflow_id)
+        prefix = f"ultracode:{workflow_id}:"
+        tasks = [
+            task
+            for task in kb.list_tasks(conn, include_archived=True, order_by="created-desc")
+            if (task.idempotency_key or "").startswith(prefix)
+        ]
+        return (
+            events[-1].id if events else None,
+            tuple(
+                sorted(
+                    (task.id, task.status, task.current_run_id, task.claim_lock, task.worker_pid)
+                    for task in tasks
+                )
+            ),
+        )
+    finally:
+        conn.close()
+
+
+def _status_workflow_unlocked(workflow_id: str, *, board: str | None = None) -> dict[str, Any]:
     kb = _kanban()
     conn = kb.connect(board=board)
     try:
@@ -2858,11 +3319,7 @@ def status_workflow(workflow_id: str, *, board: str | None = None) -> dict[str, 
         )
         skipped = _skipped(events)
         passed_loops = _loop_passed(events)
-        dynamic_done = {
-            _event_payload(event).get("logical_node")
-            for event in events
-            if event.kind == "uc_dynamic_done"
-        }
+        dynamic_done = _dynamic_done_nodes(events)
         paused = _paused(events)
         stopped_nodes = _stopped_nodes(events)
         stop_held = _stop_held_tasks(events)
@@ -2920,6 +3377,9 @@ def status_workflow(workflow_id: str, *, board: str | None = None) -> dict[str, 
             status = "WAITING_APPROVAL" if waiting else "RUNNING"
         actionable = sum(row["status"] in {"ready", "running", "todo"} for row in rows)
         results = _result_view(rows_by_logical, events)
+        terminal_at = terminal.get("at") if terminal else None
+        elapsed_until = terminal_at if isinstance(terminal_at, int) else int(time.time())
+        elapsed_seconds = max(0, elapsed_until - int(root.created_at))
         return {
             "workflow_id": workflow_id,
             "name": spec["name"],
@@ -2946,13 +3406,15 @@ def status_workflow(workflow_id: str, *, board: str | None = None) -> dict[str, 
             ],
             "budget": spec["budget"],
             "usage": _usage_view(events),
+            "advisories": _status_advisories(spec, rows, events, elapsed_seconds),
             "actionable_count": actionable,
             "stopped_task_ids": sorted(stop_held),
             "terminal": terminal,
             "latest_event_id": events[-1].id if events else 0,
-            "elapsed_seconds": max(0, int(time.time()) - int(root.created_at)),
+            "elapsed_seconds": elapsed_seconds,
             "reconcile_needed": root_done_without_terminal
             or unreconciled_continue_block
+            or pending_control is not None
             or any(value == "pending" for value in logical.values()),
         }
     finally:
@@ -2983,14 +3445,11 @@ def wait_for_workflow(
         raise WorkflowError("timeout_seconds must be positive and finite")
 
     status = status_workflow(workflow_id, board=board)
-    if timeout_seconds is None:
-        remaining = int(status["budget"]["max_elapsed_seconds"]) - int(status["elapsed_seconds"])
-        timeout_seconds = max(1, remaining) + 30
-    deadline = time.monotonic() + timeout_seconds
+    deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
 
     while True:
         state = str(status["status"])
-        deadline_reached = time.monotonic() >= deadline
+        deadline_reached = deadline is not None and time.monotonic() >= deadline
         if state in FINAL_STATUSES | ATTENTION_STATUSES or deadline_reached:
             attention = None
             if state in ATTENTION_STATUSES:
@@ -3045,7 +3504,7 @@ def wait_for_workflow(
             return notification
         time.sleep(interval_seconds)
         status = status_workflow(workflow_id, board=board)
-        if status["root_status"] == "done" and status["terminal"] is None:
+        if status.get("reconcile_needed"):
             status = reconcile(workflow_id, board=board)
 
 
@@ -3060,11 +3519,11 @@ def lifecycle_observe(task_id: str = "", board: str | None = None, **event: Any)
         if task is None or not (task.idempotency_key or "").startswith("ultracode:"):
             return {"managed": False}
         identity = json.loads(task.body or "").get("ultracode", {})
+        workflow_id = identity.get("workflow_id")
+        if not isinstance(workflow_id, str):
+            return {"managed": False}
     finally:
         conn.close()
-    workflow_id = identity.get("workflow_id")
-    if not isinstance(workflow_id, str):
-        return {"managed": False}
     result = reconcile(workflow_id, board=board)
     conn = kb.connect(board=board)
     try:
@@ -3100,7 +3559,7 @@ def workflow_events(
     conn = kb.connect(board=board)
     try:
         _load_root(conn, workflow_id)
-        events = [event for event in kb.list_events(conn, workflow_id) if event.id > after_id][-limit:]
+        events = [event for event in _list_uc_events(conn, workflow_id) if event.id > after_id][-limit:]
         return [
             {
                 "id": event.id,
@@ -3121,9 +3580,11 @@ def record_api_usage(
     usage: Any = None,
     api_request_id: str = "",
     source: str = "provider_api",
+    expected_run_id: int | None = None,
     board: str | None = None,
     **_: Any,
 ) -> dict[str, Any]:
+    task_id = _worker_task_id(task_id)
     if not task_id or not isinstance(usage, dict):
         return {"managed": False}
     token_fields = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
@@ -3138,12 +3599,23 @@ def record_api_usage(
         task = kb.get_task(conn, task_id)
         if task is None or not (task.idempotency_key or "").startswith("ultracode:"):
             return {"managed": False}
-        _authorize_active_claim(task, task_id)
+        if task.status == "done":
+            run_id = _run_fence(task_id, expected_run_id)
+            run = kb.latest_run(conn, task_id)
+            if (
+                run is None
+                or run.id != run_id
+                or run.outcome != "completed"
+                or run.ended_at is None
+            ):
+                raise WorkflowError("token telemetry does not match the completed run")
+        else:
+            _authorize_active_claim(task, task_id, expected_run_id)
         identity = json.loads(task.body or "").get("ultracode", {})
         workflow_id = identity.get("workflow_id")
         if not isinstance(workflow_id, str):
             return {"managed": False}
-        events = kb.list_events(conn, workflow_id)
+        events = _list_uc_events(conn, workflow_id)
         identity_events = (
             [
                 _event_payload(event)
@@ -3189,7 +3661,7 @@ def record_session_usage(
     board: str | None = None,
     **_: Any,
 ) -> dict[str, Any] | None:
-    task_id = task_id or os.environ.get("HERMES_KANBAN_TASK")
+    task_id = _worker_task_id(task_id)
     if not task_id or not session_id:
         return None
     kb = _kanban()
@@ -3205,7 +3677,7 @@ def record_session_usage(
         workflow_id = identity.get("workflow_id")
         if not isinstance(workflow_id, str):
             return None
-        events = kb.list_events(conn, workflow_id)
+        events = _list_uc_events(conn, workflow_id)
         if any(
             event.kind == "uc_usage"
             and _event_payload(event).get("task_id") == task_id
@@ -3253,7 +3725,6 @@ def record_session_usage(
         source=source,
         board=board,
     )
-    enforce_token_budget(task_id=task_id, board=board)
     return result
 
 
@@ -3263,7 +3734,7 @@ def leaf_context(
     board: str | None = None,
     **_: Any,
 ) -> dict[str, str] | None:
-    task_id = task_id or os.environ.get("HERMES_KANBAN_TASK", "")
+    task_id = _worker_task_id(task_id)
     if not task_id:
         return None
     kb = _kanban()
@@ -3274,7 +3745,7 @@ def leaf_context(
             return None
         packet = json.loads(task.body or "")
         identity = packet.get("ultracode", {})
-        events = kb.list_events(conn, identity.get("workflow_id"))
+        events = _list_uc_events(conn, identity.get("workflow_id"))
     finally:
         conn.close()
     execution = packet.get("execution", {})
@@ -3284,7 +3755,7 @@ def leaf_context(
             "Ultracode isolated leaf envelope: "
             f"workflow={identity.get('workflow_id')} node={identity.get('physical_node')} "
             f"tools={canonical_json(execution.get('allowed_tools', []))} "
-            f"tokens={used}/{execution.get('max_tokens')} "
+            f"tokens={used}/{execution.get('max_tokens')} (advisory) "
             f"context_digest={execution.get('context_digest')}. "
             "Do not use undeclared context or nested agents; finish through ultracode_node."
         )
@@ -3297,7 +3768,7 @@ def enforce_token_budget(
     board: str | None = None,
     **_: Any,
 ) -> dict[str, Any] | None:
-    task_id = task_id or os.environ.get("HERMES_KANBAN_TASK", "")
+    task_id = _worker_task_id(task_id)
     if not task_id:
         return None
     kb = _kanban()
@@ -3310,18 +3781,84 @@ def enforce_token_budget(
         if not (task.idempotency_key or "").startswith("ultracode:"):
             return None
         execution = packet.get("execution", {})
-        events = kb.list_events(conn, packet.get("ultracode", {}).get("workflow_id"))
+        events = _list_uc_events(conn, packet.get("ultracode", {}).get("workflow_id"))
         used = _task_token_usage(events, task_id)
     finally:
         conn.close()
     maximum = execution.get("max_tokens")
-    if not isinstance(maximum, int) or used < maximum:
+    if not isinstance(maximum, int):
         return None
-    return block_current_node(
-        {"reason": f"token budget exhausted ({used}/{maximum})", "kind": "capability"},
-        task_id=task_id,
-        board=board,
-    )
+    return {
+        "managed": True,
+        "advisory": used >= maximum,
+        "observed_tokens": used,
+        "max_tokens": maximum,
+    }
+
+
+def _assistant_completion_payload(response: object) -> dict[str, Any] | None:
+    if not isinstance(response, str):
+        return None
+    text = response.strip()
+    if not text:
+        return None
+    try:
+        payload = json.loads(text)
+    except (json.JSONDecodeError, RecursionError):
+        return None
+    if not isinstance(payload, dict) or set(payload) != {
+        "verdict",
+        "summary",
+        "outputs",
+        "artifacts",
+    }:
+        return None
+    return payload
+
+
+def adopt_assistant_completion(
+    *,
+    assistant_response: object = "",
+    response: object = "",
+    task_id: str = "",
+    board: str | None = None,
+    **_: Any,
+) -> dict[str, Any] | None:
+    """Adopt an app-server final completion envelope before session shutdown."""
+    task_id = _worker_task_id(task_id)
+    payload = _assistant_completion_payload(assistant_response or response)
+    if not task_id or payload is None:
+        return None
+    kb = _kanban()
+    conn = kb.connect(board=board)
+    try:
+        task = kb.get_task(conn, task_id)
+        if (
+            task is None
+            or task.status not in {"ready", "running"}
+            or not (task.idempotency_key or "").startswith("ultracode:")
+        ):
+            return None
+    finally:
+        conn.close()
+    return complete_current_node(payload, task_id=task_id, board=board)
+
+
+def _workflow_root_ids(conn, *, include_archived: bool, limit: int | None = None) -> list[str]:
+    kb = _kanban()
+    workflow_ids: list[str] = []
+    for task in kb.list_tasks(
+        conn,
+        include_archived=include_archived,
+        order_by="created-desc",
+    ):
+        if task.created_by != "gpt56-ultracode-runtime" or not task.title.startswith("[UC] "):
+            continue
+        if any(event.kind == "uc_created" for event in _list_uc_events(conn, task.id)):
+            workflow_ids.append(task.id)
+            if limit is not None and len(workflow_ids) >= limit:
+                break
+    return workflow_ids
 
 
 def list_workflows(*, board: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
@@ -3330,14 +3867,7 @@ def list_workflows(*, board: str | None = None, limit: int = 50) -> list[dict[st
     kb = _kanban()
     conn = kb.connect(board=board)
     try:
-        workflow_ids = [
-            row["task_id"]
-            for row in conn.execute(
-                "SELECT DISTINCT e.task_id, e.id FROM task_events e "
-                "WHERE e.kind='uc_created' ORDER BY e.id DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-        ]
+        workflow_ids = _workflow_root_ids(conn, include_archived=True, limit=limit)
     finally:
         conn.close()
     return [status_workflow(workflow_id, board=board) for workflow_id in workflow_ids]
@@ -3345,7 +3875,45 @@ def list_workflows(*, board: str | None = None, limit: int = 50) -> list[dict[st
 
 def health(*, board: str | None = None) -> dict[str, Any]:
     kb = _kanban()
-    required = ("create_task", "block_task", "archive_task")
+    conn = kb.connect(board=board)
+    try:
+        _ensure_uc_event_schema(conn)
+        current_event_id = int(
+            conn.execute(f"SELECT COALESCE(MAX(id), 0) FROM {UC_EVENT_TABLE}").fetchone()[0]
+        )
+        legacy_event_id = 0
+        if not current_event_id:
+            legacy_event_id = max(
+                (
+                    event.id
+                    for workflow_id in _workflow_root_ids(conn, include_archived=True)
+                    for event in kb.list_events(conn, workflow_id)
+                    if event.kind.startswith("uc_")
+                ),
+                default=0,
+            )
+        latest_event_id = max(
+            legacy_event_id,
+            UC_EVENT_ID_BASE + current_event_id if current_event_id else 0,
+        )
+    finally:
+        conn.close()
+    required = (
+        "connect",
+        "write_txn",
+        "create_task",
+        "get_task",
+        "list_tasks",
+        "latest_run",
+        "list_events",
+        "complete_task",
+        "edit_completed_task_result",
+        "block_task",
+        "archive_task",
+        "assign_task",
+        "unblock_task",
+        "recompute_ready",
+    )
     return {
         "ok": all(callable(getattr(kb, name, None)) for name in required),
         "schema": SCHEMA_VERSION,
@@ -3354,6 +3922,7 @@ def health(*, board: str | None = None) -> dict[str, Any]:
         "profiles": sorted(discover_profiles()),
         "saved_workflows": len(list_saved_workflows()),
         "board": board,
+        "workflow_event_cursor": str(latest_event_id),
         "ceilings": configured_ceilings(),
         "absolute_ceilings": ABSOLUTE_CEILINGS,
         "capabilities": {
@@ -3377,11 +3946,7 @@ def health(*, board: str | None = None) -> dict[str, Any]:
 def _all_logical_nodes_complete(spec: dict[str, Any], rows: list[Any], events: list[Any]) -> bool:
     node_by_id = {node["id"]: node for node in spec["nodes"]}
     rows_by_logical = _by_logical(rows)
-    completed = _skipped(events) | _loop_passed(events) | {
-        _event_payload(event).get("logical_node")
-        for event in events
-        if event.kind == "uc_dynamic_done"
-    }
+    completed = _skipped(events) | _loop_passed(events) | _dynamic_done_nodes(events)
     completed.update(
         node_id
         for node_id, physical in rows_by_logical.items()
@@ -3395,20 +3960,12 @@ def reconcile_all(*, board: str | None = None) -> list[dict[str, Any]]:
     kb = _kanban()
     conn = kb.connect(board=board)
     try:
-        candidates = [
-            row["task_id"]
-            for row in conn.execute(
-                "SELECT DISTINCT e.task_id FROM task_events e "
-                "JOIN tasks t ON t.id=e.task_id "
-                "WHERE e.kind='uc_created' AND t.status != 'archived' "
-                "ORDER BY e.task_id"
-            ).fetchall()
-        ]
+        candidates = sorted(_workflow_root_ids(conn, include_archived=False))
         workflow_ids = []
         malformed_ids = []
         for workflow_id in candidates:
             try:
-                terminal = _terminal_event(kb.list_events(conn, workflow_id))
+                terminal = _terminal_event(_list_uc_events(conn, workflow_id))
                 if terminal is None or _recoverable_completion_terminal(terminal):
                     workflow_ids.append(workflow_id)
             except Exception:
@@ -3441,6 +3998,21 @@ def reconcile_all_boards() -> list[dict[str, Any]]:
 
 def reconcile(workflow_id: str, *, board: str | None = None) -> dict[str, Any]:
     kb = _kanban()
+    probe = kb.connect(board=board)
+    try:
+        _root, _spec, probe_events = _load_root(probe, workflow_id)
+        pending_request = _pending_control_request(probe_events)
+    finally:
+        probe.close()
+    if pending_request is not None:
+        action, target = pending_request
+        return control_workflow(
+            workflow_id,
+            action,
+            task_id=target if action == "restart" else None,
+            node_id=target if action == "stop" else None,
+            board=board,
+        )
     with workflow_lock(workflow_id, board=board):
         conn = kb.connect(board=board)
         try:
@@ -3459,9 +4031,9 @@ def reconcile(workflow_id: str, *, board: str | None = None) -> dict[str, Any]:
                     return status_workflow(workflow_id, board=board)
                 if adopted:
                     rows = _managed_rows(conn, workflow_id)
-                    events = kb.list_events(conn, workflow_id)
+                    events = _list_uc_events(conn, workflow_id)
                 if _ensure_usage_floor(conn, workflow_id, rows, events):
-                    events = kb.list_events(conn, workflow_id)
+                    events = _list_uc_events(conn, workflow_id)
                 completion_error = _completed_rows_error(
                     rows,
                     workflow_id=workflow_id,
@@ -3483,16 +4055,25 @@ def reconcile(workflow_id: str, *, board: str | None = None) -> dict[str, Any]:
                             "source": "late_structured_completion",
                         },
                     )
-                    events = kb.list_events(conn, workflow_id)
+                    events = _list_uc_events(conn, workflow_id)
                     terminal = None
-            if root.status == "done":
-                if terminal is None and _all_logical_nodes_complete(spec, rows, events):
-                    _append_terminal(
+            all_complete = _all_logical_nodes_complete(spec, rows, events)
+            if terminal is None and all_complete:
+                if root.status != "done":
+                    kb.complete_task(
                         conn,
                         workflow_id,
-                        "DONE",
-                        "all required logical nodes completed",
+                        summary="Ultracode workflow completed",
+                        metadata={"ultracode": {"status": "DONE", "spec_digest": digest(spec)}},
                     )
+                _append_terminal(
+                    conn,
+                    workflow_id,
+                    "DONE",
+                    "all required logical nodes completed",
+                )
+                return status_workflow(workflow_id, board=board)
+            if root.status == "done":
                 return status_workflow(workflow_id, board=board)
             if terminal:
                 return status_workflow(workflow_id, board=board)
@@ -3506,23 +4087,15 @@ def reconcile(workflow_id: str, *, board: str | None = None) -> dict[str, Any]:
             node_by_id = {node["id"]: node for node in spec["nodes"]}
             skipped = _skipped(events)
             passed_loops = _loop_passed(events)
-            dynamic_done = {
-                _event_payload(event).get("logical_node")
-                for event in events
-                if event.kind == "uc_dynamic_done"
-            }
+            dynamic_done = _dynamic_done_nodes(events)
             approved = _approved_nodes(events)
             made_progress = True
             terminated = False
             while made_progress and not terminated:
                 made_progress = False
-                events = kb.list_events(conn, workflow_id)
+                events = _list_uc_events(conn, workflow_id)
                 passed_loops = _loop_passed(events)
-                dynamic_done = {
-                    _event_payload(event).get("logical_node")
-                    for event in events
-                    if event.kind == "uc_dynamic_done"
-                }
+                dynamic_done = _dynamic_done_nodes(events)
                 rows = _managed_rows(conn, workflow_id)
                 rows_by_logical = _by_logical(rows)
                 done_tasks = {
@@ -3640,19 +4213,15 @@ def reconcile(workflow_id: str, *, board: str | None = None) -> dict[str, Any]:
                         terminated = True
                         break
                     if advanced == "progress":
-                        events = kb.list_events(conn, workflow_id)
+                        events = _list_uc_events(conn, workflow_id)
                         passed_loops = _loop_passed(events)
-                        dynamic_done = {
-                            _event_payload(event).get("logical_node")
-                            for event in events
-                            if event.kind == "uc_dynamic_done"
-                        }
+                        dynamic_done = _dynamic_done_nodes(events)
                         made_progress = True
                         break
 
             if not terminated:
                 rows = _managed_rows(conn, workflow_id)
-                events = kb.list_events(conn, workflow_id)
+                events = _list_uc_events(conn, workflow_id)
                 if _all_logical_nodes_complete(spec, rows, events):
                     kb.complete_task(
                         conn,
@@ -3724,7 +4293,7 @@ def complete_current_node(
     unknown = set(args) - {"verdict", "summary", "outputs", "artifacts"}
     if unknown:
         raise WorkflowError(f"completion has unknown fields: {sorted(unknown)}")
-    task_id = task_id or os.environ.get("HERMES_KANBAN_TASK")
+    task_id = _worker_task_id(task_id)
     if not task_id:
         raise WorkflowError("managed task_id is required")
     expected_run_id = _run_fence(task_id, expected_run_id)
@@ -3825,7 +4394,7 @@ def block_current_node(
         max_depth=None,
         max_items=None,
     )
-    task_id = task_id or os.environ.get("HERMES_KANBAN_TASK")
+    task_id = _worker_task_id(task_id)
     if not task_id:
         raise WorkflowError("managed task_id is required")
     expected_run_id = _run_fence(task_id, expected_run_id)
@@ -3835,34 +4404,45 @@ def block_current_node(
         task = kb.get_task(conn, task_id)
         if task is None or not (task.idempotency_key or "").startswith("ultracode:"):
             raise WorkflowError(f"task {task_id} is not an Ultracode-managed node")
-        expected_run_id = _authorize_active_claim(task, task_id, expected_run_id)
         identity = json.loads(task.body or "").get("ultracode", {})
         workflow_id = identity.get("workflow_id")
         if not isinstance(workflow_id, str):
             raise WorkflowError("managed packet is missing workflow identity")
-        _load_root(conn, workflow_id)
-        # Core dependency blocks become parent-gated ``todo`` cards. A managed
-        # node is already past its IR parents, so that would immediately
-        # redispatch a parent-free external dependency. Keep the physical card
-        # sticky while preserving the worker's original kind in uc_node_blocked.
-        core_kind = "needs_input" if kind == "dependency" else kind
-        blocked = kb.block_task(
-            conn,
-            task_id,
-            reason=safe_reason,
-            kind=core_kind,
-            expected_run_id=expected_run_id,
-        )
-        if not blocked:
-            raise WorkflowError("stale run lost the block CAS")
-        _append_uc_event(
-            conn,
-            workflow_id,
-            "uc_node_blocked",
-            {**identity, "task_id": task_id, "kind": kind, "reason": safe_reason},
-        )
     finally:
         conn.close()
+    with workflow_lock(workflow_id, board=board):
+        conn = kb.connect(board=board)
+        try:
+            task = kb.get_task(conn, task_id)
+            if task is None or not (task.idempotency_key or "").startswith("ultracode:"):
+                raise WorkflowError(f"task {task_id} is not an Ultracode-managed node")
+            expected_run_id = _authorize_active_claim(task, task_id, expected_run_id)
+            identity = json.loads(task.body or "").get("ultracode", {})
+            if identity.get("workflow_id") != workflow_id:
+                raise WorkflowError("managed packet workflow changed before block")
+            _load_root(conn, workflow_id)
+            # Core dependency blocks become parent-gated ``todo`` cards. A managed
+            # node is already past its IR parents, so that would immediately
+            # redispatch a parent-free external dependency. Keep the physical card
+            # sticky while preserving the worker's original kind in uc_node_blocked.
+            core_kind = "needs_input" if kind == "dependency" else kind
+            blocked = kb.block_task(
+                conn,
+                task_id,
+                reason=safe_reason,
+                kind=core_kind,
+                expected_run_id=expected_run_id,
+            )
+            if not blocked:
+                raise WorkflowError("stale run lost the block CAS")
+            _append_uc_event(
+                conn,
+                workflow_id,
+                "uc_node_blocked",
+                {**identity, "task_id": task_id, "kind": kind, "reason": safe_reason},
+            )
+        finally:
+            conn.close()
     return reconcile(workflow_id, board=board)
 
 
@@ -3876,16 +4456,20 @@ def _attempt_lifecycle_marker(task_id: str, run_id: int, claim_lock: str) -> str
     return f"sha256:{hmac.new(claim_lock.encode(), message, hashlib.sha256).hexdigest()}"
 
 
-def _read_worker_birth_marker(task_id: str, run_id: int) -> dict[str, Any]:
-    attempt = f"{task_id}-{run_id}"
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", attempt):
-        return {"verified": False, "reason": "unsafe worker attempt identity"}
-    runs = Path(
+def _worker_run_root() -> Path:
+    return Path(
         os.environ.get(
             "HERMES_GPT56_RUN_ROOT",
             Path.home() / ".hermes/runtime/gpt56-ultracode/runs",
         )
     ).expanduser()
+
+
+def _read_worker_birth_marker(task_id: str, run_id: int) -> dict[str, Any]:
+    attempt = f"{task_id}-{run_id}"
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", attempt):
+        return {"verified": False, "reason": "unsafe worker attempt identity"}
+    runs = _worker_run_root()
     directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     descriptors: list[int] = []
@@ -3945,7 +4529,7 @@ def _worker_birth_identity(kb, conn, task) -> dict[str, Any]:
     events = kb.list_events(conn, task.id)
     persisted = [
         event
-        for event in events
+        for event in _list_uc_events(conn, task.id)
         if event.kind == "uc_worker_birth" and event.run_id == run_id
     ]
     if persisted:
@@ -3953,22 +4537,41 @@ def _worker_birth_identity(kb, conn, task) -> dict[str, Any]:
             (
                 _event_payload(event).get("worker_pid"),
                 _event_payload(event).get("create_time"),
+                _event_payload(event).get("process_group"),
                 _event_payload(event).get("claim_digest"),
             )
             for event in persisted
         }
         if len(identities) != 1:
             return {"verified": False, "reason": "worker birth identity events conflict"}
-        pid, create_time, event_claim_hash = identities.pop()
+        pid, create_time, process_group, event_claim_hash = identities.pop()
+        if process_group is None and pid == worker_pid and hasattr(os, "getpgid"):
+            try:
+                process_group = os.getpgid(worker_pid)
+            except (ProcessLookupError, PermissionError):
+                pass
         if (
             pid != worker_pid
             or isinstance(create_time, bool)
             or not isinstance(create_time, (int, float))
             or create_time <= 0
+            or (
+                process_group is not None
+                and (
+                    isinstance(process_group, bool)
+                    or not isinstance(process_group, int)
+                    or process_group <= 0
+                )
+            )
             or event_claim_hash != claim_hash
         ):
             return {"verified": False, "reason": "worker birth identity does not match current run"}
-        return {"verified": True, "create_time": float(create_time), "source": "durable_event"}
+        return {
+            "verified": True,
+            "create_time": float(create_time),
+            "process_group": process_group,
+            "source": "durable_event",
+        }
 
     marker = _read_worker_birth_marker(task.id, run_id)
     if not marker.get("verified"):
@@ -3989,8 +4592,11 @@ def _worker_birth_identity(kb, conn, task) -> dict[str, Any]:
         process = psutil.Process(worker_pid)
         environment = process.environ()
         create_time = process.create_time()
+        process_group = os.getpgid(worker_pid) if hasattr(os, "getpgid") else None
     except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess) as exc:
         return {"verified": False, "reason": f"worker birth is unreadable: {type(exc).__name__}"}
+    except (ProcessLookupError, PermissionError) as exc:
+        return {"verified": False, "reason": f"worker process group is unreadable: {type(exc).__name__}"}
     expected = {
         "HERMES_KANBAN_TASK": task.id,
         "HERMES_KANBAN_RUN_ID": str(run_id),
@@ -4001,22 +4607,40 @@ def _worker_birth_identity(kb, conn, task) -> dict[str, Any]:
     marker_time = marker["marker_mtime_ns"] / 1_000_000_000
     claimed_at = min(event.created_at for event in claimed)
     spawned_at = max(event.created_at for event in spawned)
+    spawn_payload = _event_payload(spawned[-1])
+    registered_create_time = spawn_payload.get("create_time")
+    registered_process_group = spawn_payload.get("process_group")
     if (
         create_time < claimed_at - 2
         or create_time > spawned_at + 2
         or marker_time < spawned_at - 2
         or create_time > marker_time
+        or (
+            isinstance(registered_create_time, (int, float))
+            and not isinstance(registered_create_time, bool)
+            and abs(float(registered_create_time) - create_time) > 1e-6
+        )
+        or (
+            registered_process_group is not None
+            and registered_process_group != process_group
+        )
     ):
         return {"verified": False, "reason": "worker birth time is outside its claim/spawn handoff"}
     payload = {
         "worker_pid": worker_pid,
         "create_time": create_time,
+        "process_group": process_group,
         "claim_digest": claim_hash,
         "marker_mtime_ns": marker["marker_mtime_ns"],
         "spawned_event_id": spawned[-1].id,
     }
     _append_uc_event(conn, task.id, "uc_worker_birth", payload, run_id=run_id)
-    return {"verified": True, "create_time": create_time, "source": "handoff_marker"}
+    return {
+        "verified": True,
+        "create_time": create_time,
+        "process_group": process_group,
+        "source": "handoff_marker",
+    }
 
 
 def _process_is_active(process: psutil.Process) -> bool:
@@ -4031,7 +4655,12 @@ def _process_is_active(process: psutil.Process) -> bool:
 
 
 def _attempt_processes(
-    task_id: str, run_id: int, claim_lock: str
+    task_id: str,
+    run_id: int,
+    claim_lock: str,
+    *,
+    not_before: float | None = None,
+    process_group: int | None = None,
 ) -> tuple[list[psutil.Process], set[int]]:
     expected = {
         "HERMES_KANBAN_TASK": task_id,
@@ -4060,16 +4689,73 @@ def _attempt_processes(
         try:
             environment = process.environ()
         except (psutil.AccessDenied, PermissionError, OSError):
-            # This global marker supplement has no ancestry evidence. Known
-            # root/descendant access failures are fenced in _terminate_owned_worker.
+            # A reparented same-attempt child has no ancestry evidence left.
+            # Preserve same-user processes born during this attempt as unknown
+            # rather than falsely proving quiescence when their env is unreadable.
+            try:
+                same_user = (
+                    process.uids().real == os.getuid()
+                    if hasattr(os, "getuid")
+                    else process.username() == psutil.Process().username()
+                )
+                born_in_attempt = (
+                    not_before is not None
+                    and process.create_time() >= not_before - 2
+                )
+            except (
+                AttributeError,
+                psutil.AccessDenied,
+                psutil.NoSuchProcess,
+                psutil.ZombieProcess,
+                OSError,
+            ):
+                same_user = born_in_attempt = False
+            if same_user and born_in_attempt:
+                unknown.add(process.pid)
             continue
         except (psutil.NoSuchProcess, psutil.ZombieProcess):
             continue
-        if all(environment.get(key) == value for key, value in expected.items()) or hmac.compare_digest(
+        owned_by_claim = all(environment.get(key) == value for key, value in expected.items())
+        if owned_by_claim:
+            matches.append(process)
+            continue
+        if any(key in environment for key in expected):
+            continue
+        owned_by_marker = hmac.compare_digest(
             environment.get(LIFECYCLE_MARKER_ENV, ""), lifecycle_marker
-        ):
+        )
+        same_process_group = False
+        if not owned_by_marker and process_group is not None:
+            try:
+                same_process_group = os.getpgid(process.pid) == process_group
+            except (ProcessLookupError, psutil.NoSuchProcess, psutil.ZombieProcess):
+                pass
+            except (PermissionError, OSError, psutil.AccessDenied):
+                unknown.add(process.pid)
+        if owned_by_marker or same_process_group:
             matches.append(process)
     return matches, unknown
+
+
+def _cleanup_attempt_run_home(task_id: str, run_id: int) -> str | None:
+    attempt = f"{task_id}-{run_id}"
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", attempt):
+        return "unsafe worker attempt identity"
+    runs = _worker_run_root()
+    try:
+        if runs.is_symlink() or not runs.is_dir():
+            return None if not runs.exists() else "worker run root is not a directory"
+        run_home = runs / attempt
+        if run_home.is_symlink():
+            return "worker run home is a symlink"
+        if not run_home.exists():
+            return None
+        if run_home.resolve().parent != runs.resolve():
+            return "worker run home escapes its run root"
+        shutil.rmtree(run_home)
+        return None
+    except OSError as exc:
+        return f"worker run home cleanup failed: {type(exc).__name__}"
 
 
 def _terminate_owned_worker(
@@ -4079,8 +4765,9 @@ def _terminate_owned_worker(
     worker_pid: int,
     claim_lock: str,
     worker_create_time: float,
+    worker_process_group: int | None = None,
 ) -> dict[str, Any]:
-    """Terminate only a process tree carrying this task/run claim capability."""
+    """Freeze and terminate only birth- or marker-authenticated processes."""
     expected = {
         "HERMES_KANBAN_TASK": task_id,
         "HERMES_KANBAN_RUN_ID": str(run_id),
@@ -4088,101 +4775,137 @@ def _terminate_owned_worker(
     }
     owned: dict[tuple[int, float], psutil.Process] = {}
     inventory_unknown: set[int] = set()
-    try:
-        root_process = psutil.Process(worker_pid)
-        root_environment = root_process.environ()
-        root_create_time = root_process.create_time()
-    except psutil.NoSuchProcess:
-        root_process = None
-    except (psutil.AccessDenied, psutil.ZombieProcess) as exc:
-        return {
-            "host_local": False,
-            "terminated": False,
-            "identity_verified": False,
-            "reason": f"worker identity is unreadable: {type(exc).__name__}",
-        }
-    if root_process is not None:
-        if abs(root_create_time - worker_create_time) > 1e-6:
-            return {
-                "host_local": False,
-                "terminated": False,
-                "identity_verified": False,
-                "reason": "worker PID birth identity does not match the registered attempt",
-            }
-        if not all(root_environment.get(key) == value for key, value in expected.items()):
-            return {
-                "host_local": False,
-                "terminated": False,
-                "identity_verified": False,
-                "reason": "worker PID does not carry the current task/run claim capability",
-            }
-        candidates = [root_process]
+    signal_denied: set[int] = set()
+    identity_verified = False
+    root_reason: str | None = None
+
+    def _freeze(process: psutil.Process) -> bool:
+        if process.pid == os.getpid() or not _process_is_active(process):
+            return False
         try:
-            candidates.extend(root_process.children(recursive=True))
-        except (psutil.AccessDenied, PermissionError, OSError):
-            inventory_unknown.add(root_process.pid)
-        except psutil.NoSuchProcess:
-            pass
-        for process in candidates:
-            try:
-                owned[(process.pid, process.create_time())] = process
-            except psutil.AccessDenied:
-                inventory_unknown.add(process.pid)
-            except (psutil.NoSuchProcess, psutil.ZombieProcess):
-                pass
-    attempt_processes, scan_unknown = _attempt_processes(task_id, run_id, claim_lock)
-    inventory_unknown.update(scan_unknown)
-    for process in attempt_processes:
-        try:
-            owned[(process.pid, process.create_time())] = process
+            key = (process.pid, process.create_time())
+            if key in owned:
+                return False
+            owned[key] = process
+            suspend = getattr(process, "suspend", None)
+            if callable(suspend):
+                suspend()
+            return True
         except psutil.AccessDenied:
             inventory_unknown.add(process.pid)
         except (psutil.NoSuchProcess, psutil.ZombieProcess):
             pass
-    # ponytail: fail closed without OS job containment; use cgroups/job objects when Hermes exposes them.
+        return False
+
+    def _owned_active(key: tuple[int, float], process: psutil.Process) -> bool:
+        try:
+            return (
+                process.pid == key[0]
+                and abs(process.create_time() - key[1]) <= 1e-6
+                and _process_is_active(process)
+            )
+        except psutil.AccessDenied:
+            inventory_unknown.add(process.pid)
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            pass
+        return False
+
+    try:
+        candidate = psutil.Process(worker_pid)
+        root_environment = candidate.environ()
+        root_create_time = candidate.create_time()
+    except (psutil.NoSuchProcess, psutil.ZombieProcess):
+        root_process = None
+    except psutil.AccessDenied as exc:
+        root_process = None
+        inventory_unknown.add(worker_pid)
+        root_reason = f"worker identity is unreadable: {type(exc).__name__}"
+    else:
+        if abs(root_create_time - worker_create_time) > 1e-6:
+            root_process = None
+            root_reason = "worker PID birth identity does not match the registered attempt"
+        elif not all(root_environment.get(key) == value for key, value in expected.items()):
+            root_process = None
+            root_reason = "worker PID does not carry the current task/run claim capability"
+        else:
+            root_process = candidate
+            identity_verified = True
+            _freeze(root_process)
+            for _ in range(8):
+                try:
+                    descendants = root_process.children(recursive=True)
+                except (psutil.AccessDenied, PermissionError, OSError):
+                    inventory_unknown.add(root_process.pid)
+                    break
+                except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                    descendants = []
+                added = False
+                for process in descendants:
+                    added = _freeze(process) or added
+                if not added:
+                    break
+            else:
+                inventory_unknown.add(-1)
+
+    attempt_processes, scan_unknown = _attempt_processes(
+        task_id,
+        run_id,
+        claim_lock,
+        not_before=worker_create_time,
+        process_group=worker_process_group if identity_verified else None,
+    )
+    inventory_unknown.update(scan_unknown)
+    for process in attempt_processes:
+        _freeze(process)
+
+    # Without a birth-bound root or lifecycle marker there is no process to
+    # signal safely, so preserve the claim rather than infer extinction.
     if root_process is None and not owned and not inventory_unknown:
         return {
             "host_local": True,
             "terminated": False,
-            "identity_verified": True,
+            "identity_verified": identity_verified,
             "owned_pids": [],
             "survivor_pids": [],
             "inventory_complete": False,
             "inventory_unknown_pids": [],
             "signal_denied_pids": [],
-            "reason": "registered worker root is absent; descendant extinction cannot be proven",
+            "reason": root_reason or "registered worker root is absent; descendant extinction cannot be proven",
         }
 
-    signal_denied: set[int] = set()
-    ordered = sorted(owned.values(), key=lambda process: process.pid != worker_pid)
-    for process in ordered:
-        if process.pid == os.getpid() or not _process_is_active(process):
+    for key, process in owned.items():
+        if not _owned_active(key, process):
             continue
         try:
-            process.terminate()
+            process.kill()
         except psutil.NoSuchProcess:
             pass
         except psutil.AccessDenied:
             signal_denied.add(process.pid)
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and any(_process_is_active(process) for process in owned.values()):
-        time.sleep(0.05)
-    for process in owned.values():
-        if _process_is_active(process):
-            try:
-                process.kill()
-            except psutil.NoSuchProcess:
-                pass
-            except psutil.AccessDenied:
-                signal_denied.add(process.pid)
     deadline = time.monotonic() + 3
-    while time.monotonic() < deadline and any(_process_is_active(process) for process in owned.values()):
+    while time.monotonic() < deadline and any(
+        _owned_active(key, process) for key, process in owned.items()
+    ):
         time.sleep(0.05)
 
-    late, late_unknown = _attempt_processes(task_id, run_id, claim_lock)
+    late, late_unknown = _attempt_processes(
+        task_id,
+        run_id,
+        claim_lock,
+        not_before=worker_create_time,
+        process_group=worker_process_group if identity_verified else None,
+    )
     inventory_unknown.update(late_unknown)
     for process in late:
-        if process.pid == os.getpid() or not _process_is_active(process):
+        _freeze(process)
+        try:
+            key = (process.pid, process.create_time())
+        except psutil.AccessDenied:
+            inventory_unknown.add(process.pid)
+            continue
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            continue
+        if process.pid == os.getpid() or not _owned_active(key, process):
             continue
         try:
             process.kill()
@@ -4192,88 +4915,111 @@ def _terminate_owned_worker(
             signal_denied.add(process.pid)
     if late:
         time.sleep(0.1)
-    final_attempts, final_unknown = _attempt_processes(task_id, run_id, claim_lock)
+
+    final_attempts, final_unknown = _attempt_processes(
+        task_id,
+        run_id,
+        claim_lock,
+        not_before=worker_create_time,
+        process_group=worker_process_group if identity_verified else None,
+    )
     inventory_unknown.update(final_unknown)
+    time.sleep(0.05)
+    confirmed_attempts, confirmed_unknown = _attempt_processes(
+        task_id,
+        run_id,
+        claim_lock,
+        not_before=worker_create_time,
+        process_group=worker_process_group if identity_verified else None,
+    )
+    inventory_unknown.update(confirmed_unknown)
     survivors = sorted(
         {
             process.pid
-            for process in [*owned.values(), *final_attempts]
+            for key, process in owned.items()
+            if _owned_active(key, process)
+        }
+        | {
+            process.pid
+            for process in [*final_attempts, *confirmed_attempts]
             if _process_is_active(process)
         }
     )
+    cleanup_error = None
+    if not survivors and not inventory_unknown and not signal_denied:
+        cleanup_error = _cleanup_attempt_run_home(task_id, run_id)
     inventory_complete = not inventory_unknown
+    terminated = not survivors and inventory_complete and not signal_denied and cleanup_error is None
+    reason = None
+    if cleanup_error:
+        reason = cleanup_error
+    elif not inventory_complete:
+        reason = "owned worker process inventory is incomplete"
+    elif signal_denied:
+        reason = "owned worker signal permission was denied"
+    elif survivors:
+        reason = "owned worker process tree survived termination"
     return {
         "host_local": True,
-        "terminated": not survivors and inventory_complete,
-        "identity_verified": True,
+        "terminated": terminated,
+        "identity_verified": identity_verified,
         "owned_pids": sorted({process.pid for process in owned.values()}),
         "survivor_pids": survivors,
         "inventory_complete": inventory_complete,
         "inventory_unknown_pids": sorted(inventory_unknown),
         "signal_denied_pids": sorted(signal_denied),
-        **(
-            {
-                "reason": (
-                    "owned worker process inventory is incomplete"
-                    if not inventory_complete
-                    else "owned worker signal permission was denied"
-                    if signal_denied
-                    else "owned worker process tree survived termination"
-                )
-            }
-            if survivors or not inventory_complete
-            else {}
-        ),
+        **({"reason": reason} if reason else {}),
     }
 
 
-def _hold_ready_task(kb, conn, task_id: str, *, reason: str | None) -> bool:
-    """Atomically hold only an unclaimed ready task."""
-    with kb.write_txn(conn):
-        row = conn.execute(
-            "SELECT block_kind, block_recurrences FROM tasks WHERE id=?",
-            (task_id,),
-        ).fetchone()
-        if row is None:
+def _fence_task(
+    kb,
+    conn,
+    task_id: str,
+    *,
+    reason: str | None,
+    expected_run_id: int | None = None,
+    expected_worker_pid: int | None = None,
+    expected_claim_lock: str | None = None,
+) -> bool:
+    """Hold one queued card or the exact observed run through stock Kanban."""
+    current = kb.get_task(conn, task_id)
+    if current is None:
+        return False
+    if expected_run_id is None:
+        if (
+            current.status not in {"todo", "ready"}
+            or current.current_run_id is not None
+            or current.claim_lock is not None
+            or current.worker_pid is not None
+        ):
             return False
-        recurrences = (
-            int(row["block_recurrences"] or 0) + 1
-            if row["block_kind"] == "transient"
-            else 1
-        )
-        changed = conn.execute(
-            """
-            UPDATE tasks
-               SET status='blocked',
-                   block_kind='transient',
-                   block_recurrences=?
-             WHERE id=?
-               AND status='ready'
-               AND current_run_id IS NULL
-               AND claim_lock IS NULL
-               AND claim_expires IS NULL
-               AND worker_pid IS NULL
-            """,
-            (recurrences, task_id),
-        )
-        if changed.rowcount != 1:
-            return False
-        run_id = (
-            kb._synthesize_ended_run(conn, task_id, outcome="blocked", summary=reason)
-            if reason
-            else None
-        )
-        kb._append_event(
+    elif (
+        current.status != "running"
+        or current.current_run_id != expected_run_id
+        or current.worker_pid != expected_worker_pid
+        or current.claim_lock != expected_claim_lock
+    ):
+        return False
+    return bool(
+        kb.block_task(
             conn,
             task_id,
-            "blocked",
-            {"reason": reason, "kind": "transient", "recurrences": recurrences},
-            run_id=run_id,
+            reason=reason,
+            kind="transient",
+            expected_run_id=expected_run_id,
         )
-    return True
+    )
 
 
-def _hold_task(kb, conn, task_id: str, *, reason: str) -> tuple[str, Any, dict[str, Any]]:
+def _hold_task(
+    kb,
+    conn,
+    task_id: str,
+    *,
+    reason: str,
+    defer_fence: bool = False,
+) -> tuple[str, Any, dict[str, Any]]:
     """Fence one runnable task without ever releasing a live worker claim."""
     task = kb.get_task(conn, task_id)
     if task is None:
@@ -4282,8 +5028,10 @@ def _hold_task(kb, conn, task_id: str, *, reason: str) -> tuple[str, Any, dict[s
         return "completed", task, {}
     if task.status == "blocked":
         return "held", task, {}
-    if task.status == "ready":
-        if _hold_ready_task(kb, conn, task_id, reason=reason):
+    if task.status in {"todo", "ready"}:
+        if defer_fence:
+            return "prepared", task, {}
+        if _fence_task(kb, conn, task_id, reason=reason):
             return "held", kb.get_task(conn, task_id), {}
         task = kb.get_task(conn, task_id)
         if task is None:
@@ -4292,13 +5040,15 @@ def _hold_task(kb, conn, task_id: str, *, reason: str) -> tuple[str, Any, dict[s
             return "completed", task, {}
         if task.status == "blocked":
             return "held", task, {}
-    if task.status not in {"ready", "running"}:
+    if task.status not in {"todo", "ready", "running"}:
         return "pending", task, {"reason": f"cannot safely hold task from {task.status}"}
 
     run_id = task.current_run_id if task.status == "running" else None
     termination: dict[str, Any] = {}
     if task.status == "running":
         if task.worker_pid is None:
+            if defer_fence and run_id is not None and task.claim_lock:
+                return "prepared", task, {}
             return "pending", task, {"reason": "worker PID registration is not yet proven"}
         if run_id is None or not task.claim_lock:
             return "pending", task, {"reason": "running task lacks its run/claim fence"}
@@ -4320,6 +5070,7 @@ def _hold_task(kb, conn, task_id: str, *, reason: str) -> tuple[str, Any, dict[s
             worker_pid=task.worker_pid,
             claim_lock=task.claim_lock,
             worker_create_time=birth["create_time"],
+            worker_process_group=birth.get("process_group"),
         )
         if not (termination.get("host_local") and termination.get("terminated")):
             return "pending", task, termination
@@ -4329,20 +5080,28 @@ def _hold_task(kb, conn, task_id: str, *, reason: str) -> tuple[str, Any, dict[s
         return "completed", current, termination
     if current.status == "blocked":
         return "held", current, termination
-    if current.status == "running" and current.current_run_id != run_id:
-        return "pending", current, {**termination, "reason": "run fence changed while stopping"}
-    if current.status not in {"ready", "running"}:
+    if current.status == "running" and (
+        current.current_run_id != run_id
+        or current.worker_pid != task.worker_pid
+        or current.claim_lock != task.claim_lock
+    ):
+        return "pending", current, {**termination, "reason": "worker fence changed while stopping"}
+    if current.status not in {"todo", "ready", "running"}:
         return "pending", current, {**termination, "reason": f"task changed to {current.status}"}
+    if defer_fence:
+        return "prepared", current, termination
 
     held = (
-        _hold_ready_task(kb, conn, task_id, reason=reason)
-        if current.status == "ready"
-        else kb.block_task(
+        _fence_task(kb, conn, task_id, reason=reason)
+        if current.status in {"todo", "ready"}
+        else _fence_task(
+            kb,
             conn,
             task_id,
             reason=reason,
-            kind="transient",
             expected_run_id=run_id,
+            expected_worker_pid=task.worker_pid,
+            expected_claim_lock=task.claim_lock,
         )
     )
     current = kb.get_task(conn, task_id)
@@ -4355,18 +5114,222 @@ def _hold_task(kb, conn, task_id: str, *, reason: str) -> tuple[str, Any, dict[s
     return "pending", current, {**termination, "reason": "hold CAS lost"}
 
 
+def _invalidate_resume_suffix(kb, conn, workflow_id: str, spec, rows, events) -> None:
+    failed_task_ids = {
+        payload.get("task_id")
+        for event in events
+        if event.kind == "uc_dynamic_item_failed"
+        for payload in [_event_payload(event)]
+        if isinstance(payload.get("task_id"), str)
+    }
+    first_incomplete = next(
+        (
+            index
+            for index, row in enumerate(rows)
+            if row["status"] != "done" and row["id"] not in failed_task_ids
+        ),
+        None,
+    )
+    if first_incomplete is None:
+        return
+    suffix = rows[first_incomplete:]
+    logical_nodes = {_packet(row)["ultracode"]["logical_node"] for row in suffix}
+    changed = True
+    while changed:
+        changed = False
+        for node in spec["nodes"]:
+            if node["id"] not in logical_nodes and logical_nodes.intersection(node.get("needs", [])):
+                logical_nodes.add(node["id"])
+                changed = True
+    for row in reversed(suffix):
+        if row["status"] != "archived" and not kb.archive_task(conn, row["id"]):
+            raise WorkflowError(f"failed to reset stopped task {row['id']} for resume")
+    _append_uc_event(
+        conn,
+        workflow_id,
+        "uc_resume_invalidated",
+        {
+            "task_ids": [row["id"] for row in suffix],
+            "logical_nodes": sorted(logical_nodes),
+        },
+    )
+
+
 def control_workflow(
     workflow_id: str,
     action: str,
     *,
     node_id: str | None = None,
+    task_id: str | None = None,
     approval_scope: str | None = None,
     reason: str | None = None,
     board: str | None = None,
 ) -> dict[str, Any]:
     if action not in {"pause", "resume", "stop", "restart", "cancel", "approve"}:
         raise WorkflowError("control action must be pause, resume, stop, restart, cancel, or approve")
+    if task_id is not None and (action != "restart" or node_id is not None):
+        raise WorkflowError("task_id is only valid for one physical restart")
     kb = _kanban()
+    if action == "restart" and task_id is not None:
+        with workflow_lock(workflow_id, board=board):
+            conn = kb.connect(board=board)
+            try:
+                _root, spec, events = _load_root(conn, workflow_id)
+                selected = next(
+                    (row for row in _managed_rows(conn, workflow_id) if row["id"] == task_id),
+                    None,
+                )
+                if selected is None:
+                    raise WorkflowError("restart task is not a physical agent in this workflow")
+                task = kb.get_task(conn, task_id)
+                if task is None:
+                    raise WorkflowError("restart task is no longer running")
+                pending_restart_payload = None
+                for event in events:
+                    payload = _event_payload(event)
+                    if event.kind == "uc_restart_pending" and payload.get("task_id") == task_id:
+                        pending_restart_payload = payload
+                    elif event.kind == "uc_attempt_restarted" and payload.get("task_id") == task_id:
+                        pending_restart_payload = None
+                if pending_restart_payload is None and task.status != "running":
+                    raise WorkflowError("restart task is no longer running")
+                if task.status in {"done", "archived"}:
+                    _append_uc_event(
+                        conn,
+                        workflow_id,
+                        "uc_attempt_restarted",
+                        {
+                            "task_id": task_id,
+                            "restarted": False,
+                            "reason": "replacement completed before replay",
+                            "replacement_run_id": task.current_run_id,
+                        },
+                    )
+                    return status_workflow(workflow_id, board=board)
+                pending_source_present = (
+                    pending_restart_payload is not None
+                    and "source_run_id" in pending_restart_payload
+                )
+                pending_source_run_id = (pending_restart_payload or {}).get("source_run_id")
+                source_run_id = (
+                    pending_source_run_id
+                    if pending_source_present
+                    else task.current_run_id
+                )
+                reserved = any(
+                    event.kind == "uc_launch_reserved"
+                    and _event_payload(event).get("task_id") == task_id
+                    and _event_payload(event).get("source_run_id") == source_run_id
+                    for event in events
+                )
+                replacement_run_id = task.current_run_id
+                replacement_claimed = (
+                    pending_source_present
+                    and isinstance(replacement_run_id, int)
+                    and replacement_run_id != pending_source_run_id
+                )
+                if replacement_claimed:
+                    if not reserved:
+                        _require_launch_capacity(conn, workflow_id, spec, 1, events=events)
+                        _append_uc_event(
+                            conn,
+                            workflow_id,
+                            "uc_launch_reserved",
+                            {"task_id": task_id, "source_run_id": source_run_id, "count": 1},
+                        )
+                    _append_uc_event(
+                        conn,
+                        workflow_id,
+                        "uc_attempt_restarted",
+                        {
+                            "task_id": task_id,
+                            "source_run_id": source_run_id,
+                            "replacement_run_id": replacement_run_id,
+                            "recovered_after_relaunch": True,
+                        },
+                    )
+                    return status_workflow(workflow_id, board=board)
+                if not reserved:
+                    _require_launch_capacity(conn, workflow_id, spec, 1, events=events)
+                if pending_restart_payload is None:
+                    _append_uc_event(
+                        conn,
+                        workflow_id,
+                        "uc_restart_pending",
+                        {
+                            "task_id": task_id,
+                            "source_run_id": source_run_id,
+                            "status": task.status,
+                        },
+                    )
+                if not reserved:
+                    _append_uc_event(
+                        conn,
+                        workflow_id,
+                        "uc_launch_reserved",
+                        {"task_id": task_id, "source_run_id": source_run_id, "count": 1},
+                    )
+                assignee = task.assignee
+                state, current, termination = _hold_task(
+                    kb,
+                    conn,
+                    task_id,
+                    reason="Ultracode physical agent restart",
+                )
+                if state == "pending":
+                    return status_workflow(workflow_id, board=board)
+                if state == "completed":
+                    _append_uc_event(
+                        conn,
+                        workflow_id,
+                        "uc_attempt_restarted",
+                        {
+                            "task_id": task_id,
+                            "restarted": False,
+                            "reason": "task completed before relaunch",
+                            "termination": termination,
+                        },
+                    )
+                    return status_workflow(workflow_id, board=board)
+                if state != "held":
+                    raise WorkflowError("restart task completed before it could be relaunched")
+                if assignee is not None:
+                    kb.assign_task(conn, task_id, assignee)
+                if not kb.unblock_task(conn, task_id):
+                    raise WorkflowError("failed to relaunch selected physical agent")
+                _append_uc_event(
+                    conn,
+                    workflow_id,
+                    "uc_attempt_restarted",
+                    {"task_id": task_id, "termination": termination},
+                )
+            finally:
+                conn.close()
+        return status_workflow(workflow_id, board=board)
+    if action == "restart" and node_id is not None:
+        conn = kb.connect(board=board)
+        try:
+            _root, _spec, events = _load_root(conn, workflow_id)
+            already_stopped = node_id in _stopped_nodes(events)
+        finally:
+            conn.close()
+        if not already_stopped:
+            stopped = control_workflow(
+                workflow_id,
+                "stop",
+                node_id=node_id,
+                reason=reason or "operator restart",
+                board=board,
+            )
+            if stopped["status"] == "STOP_PENDING":
+                return stopped
+            return control_workflow(
+                workflow_id,
+                "restart",
+                node_id=node_id,
+                reason=reason,
+                board=board,
+            )
     follow_up = False
     with workflow_lock(workflow_id, board=board):
         conn = kb.connect(board=board)
@@ -4381,7 +5344,7 @@ def control_workflow(
                 if not _paused(events):
                     _append_uc_event(conn, workflow_id, "uc_paused", {"reason": reason or "operator pause"})
                     for row in _managed_rows(conn, workflow_id):
-                        if row["status"] == "ready" and _hold_ready_task(
+                        if row["status"] == "ready" and _fence_task(
                             kb, conn, row["id"], reason=None
                         ):
                             _append_uc_event(
@@ -4391,6 +5354,17 @@ def control_workflow(
                                 {"task_id": row["id"]},
                             )
             elif action in {"resume", "restart"}:
+                stopped_nodes = _stopped_nodes(events)
+                if action == "resume" and None in stopped_nodes:
+                    _invalidate_resume_suffix(
+                        kb,
+                        conn,
+                        workflow_id,
+                        spec,
+                        _managed_rows(conn, workflow_id),
+                        events,
+                    )
+                    events = _list_uc_events(conn, workflow_id)
                 if action == "resume" and _paused(events):
                     for held_id in _pause_held_tasks(events):
                         task = kb.get_task(conn, held_id)
@@ -4486,7 +5460,7 @@ def control_workflow(
                             {"logical_node": stop_key, "tasks": pending},
                         )
                         return status_workflow(workflow_id, board=board)
-                    if _terminal_event(kb.list_events(conn, workflow_id)):
+                    if _terminal_event(_list_uc_events(conn, workflow_id)):
                         return status_workflow(workflow_id, board=board)
                     _append_uc_event(
                         conn,
@@ -4550,7 +5524,6 @@ def control_workflow(
                         "uc_cancel_held",
                         {"task_id": task.id, "termination": termination},
                     )
-                    kb._cleanup_worker_tmux(conn, task.id)
                     kb.archive_task(conn, task.id)
                 if pending:
                     _append_uc_event(
@@ -4583,7 +5556,10 @@ def control_workflow(
         finally:
             conn.close()
     if follow_up:
-        return reconcile(workflow_id, board=board)
+        result = reconcile(workflow_id, board=board)
+        if action == "resume":
+            result["background_handoff"] = watch_handoff(workflow_id, board=board)
+        return result
     return status_workflow(workflow_id, board=board)
 
 
@@ -4923,7 +5899,7 @@ def _is_watch_command(args: dict[str, Any]) -> bool:
 
     command, active_heredocs, unsupported_heredoc = strip_heredocs(command)
     if unsupported_heredoc:
-        return True
+        return False
     substitutions = [
         nested
         for body in active_heredocs
@@ -4992,7 +5968,7 @@ def _is_watch_command(args: dict[str, Any]) -> bool:
         if command.startswith("$((", index):
             closing = arithmetic_end(command, index + 3)
             if closing is None:
-                return True
+                return False
             masked.append(arithmetic_marker(command[index + 3 : closing - 2]))
             index = closing
             word_start = False
@@ -5000,7 +5976,7 @@ def _is_watch_command(args: dict[str, Any]) -> bool:
         if command.startswith("$[", index):
             closing = balanced_expansion_end(command, index + 2, "[", "]")
             if closing is None:
-                return True
+                return False
             masked.append(arithmetic_marker(command[index + 2 : closing - 1]))
             index = closing
             word_start = False
@@ -5017,7 +5993,7 @@ def _is_watch_command(args: dict[str, Any]) -> bool:
         if command.startswith("((", index):
             closing = arithmetic_end(command, index + 2)
             if closing is None:
-                return True
+                return False
             masked.append(arithmetic_marker(command[index + 2 : closing - 2]))
             index = closing
             word_start = False
@@ -5173,16 +6149,16 @@ def _is_watch_command(args: dict[str, Any]) -> bool:
             return True
         inert, supported = arithmetic_without_substitutions(expression)
         if not supported:
-            return True
+            return False
         inert = re.sub(r"\b[0-9]+#[0-9A-Za-z@_]+", "0", inert)
         inert = re.sub(r"\b0[xX][0-9A-Fa-f]+", "0", inert)
         visited = seen or set()
         if len(visited) >= 64:
-            return True
+            return False
         names = set(re.findall(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*", inert))
         for name in names:
             if name in visited:
-                return True
+                continue
             if name in variables:
                 value = variables[name]
             elif name in unset_variables:
@@ -5190,9 +6166,9 @@ def _is_watch_command(args: dict[str, Any]) -> bool:
             elif name in os.environ:
                 value = os.environ[name]
             elif state_tainted:
-                return True
+                continue
             elif not nested_value:
-                return True
+                continue
             else:
                 continue
             if arithmetic_requires_guard(
@@ -5328,6 +6304,26 @@ def _is_watch_command(args: dict[str, Any]) -> bool:
                 while index < len(cleaned) and cleaned[index] in {"-p", "--"}:
                     index += 1
                 continue
+            if executable == "nohup":
+                index += 1
+                if index < len(cleaned) and cleaned[index] == "--":
+                    index += 1
+                continue
+            if executable == "nice":
+                index += 1
+                while index < len(cleaned):
+                    option = cleaned[index]
+                    if option == "--":
+                        index += 1
+                        break
+                    if option in {"-n", "--adjustment"}:
+                        index += 2
+                        continue
+                    if option.startswith("--adjustment=") or re.fullmatch(r"-\d+", option):
+                        index += 1
+                        continue
+                    break
+                continue
             if executable == "eval":
                 evaluated = " ".join(expand_known(word) for word in cleaned[index + 1 :])
                 if evaluated and _is_watch_command({"command": evaluated}):
@@ -5375,9 +6371,6 @@ def _is_watch_command(args: dict[str, Any]) -> bool:
             continue
         executable_word = expand_known(cleaned[index])
         if Path(executable_word).name != "hermes":
-            dynamic_executable = "$" in executable_word or "__uc_substitution__" in executable_word
-            if dynamic_executable:
-                return True
             continue
         position = index + 1
         no_value_options = {
@@ -5409,12 +6402,7 @@ def _is_watch_command(args: dict[str, Any]) -> bool:
                 continue
             break
         subcommand = [expand_known(word) for word in cleaned[position : position + 2]]
-        dynamic = ["$" in word or "__uc_substitution__" in word for word in subcommand]
-        if subcommand and dynamic[0]:
-            return True
-        if len(subcommand) == 2 and subcommand[0] == "ultracode" and (
-            subcommand[1] == "watch" or dynamic[1]
-        ):
+        if len(subcommand) == 2 and subcommand == ["ultracode", "watch"]:
             return True
     return False
 
@@ -5445,7 +6433,7 @@ def pre_tool_call(
                 "action": "block",
                 "message": "Ultracode watcher is notification-owned; do not wait, poll, or read its log.",
             }
-    task_id = task_id or os.environ.get("HERMES_KANBAN_TASK", "")
+    task_id = _worker_task_id(task_id)
     if not task_id:
         return None
     kb = _kanban()
@@ -5453,9 +6441,6 @@ def pre_tool_call(
     try:
         task = kb.get_task(conn, task_id)
         packet = json.loads(task.body or "") if task is not None else {}
-        identity = packet.get("ultracode", {}) if isinstance(packet, dict) else {}
-        workflow_id = identity.get("workflow_id")
-        events = kb.list_events(conn, workflow_id) if isinstance(workflow_id, str) else []
     finally:
         conn.close()
     if task is None or not (task.idempotency_key or "").startswith("ultracode:"):
@@ -5483,17 +6468,6 @@ def pre_tool_call(
         }
     if isinstance(allowed_tools, list) and tool_name not in allowed_tools:
         return {"action": "block", "message": f"{tool_name} is outside this leaf's tool allowlist"}
-    max_tokens = execution.get("max_tokens")
-    if (
-        isinstance(max_tokens, int)
-        and not isinstance(max_tokens, bool)
-        and _task_token_usage(events, task_id) >= max_tokens
-        and tool_name not in CONTROL_TOOLS
-    ):
-        return {
-            "action": "block",
-            "message": f"leaf token budget exhausted ({_task_token_usage(events, task_id)}/{max_tokens})",
-        }
     if tool_name == "kanban_complete":
         metadata = args.get("metadata")
         submission = metadata.get("ultracode_submission") if isinstance(metadata, dict) else None

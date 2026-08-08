@@ -3,3 +3,4 @@ __pycache__/
 .pytest_cache/
 .coverage
 .DS_Store
+runtime-assets/codex-ultracode-home/auth.json

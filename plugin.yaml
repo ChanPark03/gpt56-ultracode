@@ -1,6 +1,6 @@
 name: gpt56-ultracode-runtime
-version: 2.4.0
-description: Main-generated finite workflows with durable lifecycle, events, and run views.
+version: 2.5.1
+description: Main-generated dynamic workflows with durable lifecycle, events, and run views.
 author: Chan Park
 kind: standalone
 provides_tools:
@@ -13,7 +13,6 @@ provides_hooks:
   - post_api_request
   - post_llm_call
   - on_session_end
-  - kanban_task_claimed
   - kanban_task_completed
   - kanban_task_blocked
 provides_commands:

@@ -1,4 +1,4 @@
-"""Hermes-native finite Ultracode workflow plugin."""
+"""Hermes-native dynamic Ultracode workflow plugin."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ else:  # direct test/import probe; Hermes loads the package branch above
     import runtime as _runtime
 
 WorkflowError = _runtime.WorkflowError
+adopt_assistant_completion = _runtime.adopt_assistant_completion
 block_current_node = _runtime.block_current_node
 complete_current_node = _runtime.complete_current_node
 control_workflow = _runtime.control_workflow
@@ -73,7 +74,7 @@ AGENT_PROPERTIES = {
     "skills": {"type": "array", "items": {"type": "string"}},
     "tools": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
     "workspace": WORKSPACE_SCHEMA,
-    "max_runtime_seconds": {"type": "integer", "minimum": 1},
+    "max_runtime_seconds": {"type": "integer", "minimum": 1, "maximum": (1 << 63) - 1},
     "max_retries": {"type": "integer", "minimum": 0},
     "max_tokens": {"type": "integer", "minimum": 1},
     "max_context_chars": {"type": "integer", "minimum": 1},
@@ -238,9 +239,11 @@ WORKFLOW_SCHEMA = {
             "spec": WORKFLOW_SPEC_SCHEMA,
             "workflow_id": {"type": "string"},
             "node_id": {"type": "string"},
+            "task_id": {"type": "string"},
             "saved_name": {"type": "string"},
+            "saved_scope": {"type": "string", "enum": ["project", "personal"]},
             "approval_token": {"type": "string"},
-            "arguments": {"type": "object", "additionalProperties": True},
+            "arguments": {},
             "approval_scope": {"type": "string"},
             "reason": {"type": "string"},
             "board": {"type": "string"},
@@ -293,20 +296,32 @@ def workflow_handler(args: dict[str, Any], **_: Any) -> str:
         if action == "preview":
             spec = args.get("spec")
             if spec is None:
-                spec = load_workflow(_required(args, "saved_name"))["spec"]
-            result = preview_workflow(spec, arguments=args.get("arguments"))
+                spec = load_workflow(
+                    _required(args, "saved_name"), scope=args.get("saved_scope")
+                )["spec"]
+            result = preview_workflow(
+                spec,
+                arguments=args["arguments"] if "arguments" in args else _runtime.ARGUMENTS_UNSET,
+            )
         elif action == "save":
-            result = save_workflow(_required(args, "saved_name"), _required(args, "spec"))
+            result = save_workflow(
+                _required(args, "saved_name"),
+                _required(args, "spec"),
+                scope=args.get("saved_scope") or "personal",
+            )
         elif action == "load":
-            result = load_workflow(_required(args, "saved_name"))
+            result = load_workflow(
+                _required(args, "saved_name"), scope=args.get("saved_scope")
+            )
         elif action == "list_saved":
-            result = list_saved_workflows()
+            result = list_saved_workflows(scope=args.get("saved_scope"))
         elif action in {"start", "create"}:
             result = start_workflow(
                 args.get("spec"),
                 saved_name=args.get("saved_name"),
+                saved_scope=args.get("saved_scope"),
                 approval_token=_required(args, "approval_token"),
-                arguments=args.get("arguments"),
+                arguments=args["arguments"] if "arguments" in args else _runtime.ARGUMENTS_UNSET,
                 board=board,
             )
         elif action == "list":
@@ -344,6 +359,7 @@ def workflow_handler(args: dict[str, Any], **_: Any) -> str:
                 _required(args, "workflow_id"),
                 action,
                 node_id=args.get("node_id"),
+                task_id=args.get("task_id"),
                 approval_scope=args.get("approval_scope"),
                 reason=args.get("reason"),
                 board=board,
@@ -412,6 +428,10 @@ def command_handler(raw: str = "") -> str:
             payload = {"action": action, "workflow_id": parts[1]}
             if action == "cancel" and len(parts) > 2:
                 payload["reason"] = " ".join(parts[2:])
+            elif action == "stop" and len(parts) == 3:
+                payload["node_id"] = parts[2]
+            elif action == "restart" and len(parts) == 3:
+                payload["task_id"] = parts[2]
             return workflow_handler(payload)
         raise WorkflowError("invalid /ultracode command")
     except Exception as exc:
@@ -456,10 +476,15 @@ def _configure_worker_runtime() -> None:
         if real_codex and Path(real_codex).resolve() != wrapper.resolve():
             os.environ["HERMES_GPT56_REAL_CODEX"] = real_codex
     os.environ.setdefault("HERMES_GPT56_CODEX_HOME", str(template))
-    os.environ.setdefault(
-        "HERMES_GPT56_RUN_ROOT",
-        str(Path.home() / ".hermes/runtime/gpt56-ultracode/runs"),
+    hermes_home = Path(
+        os.environ.get("HERMES_HOME") or Path.home() / ".hermes"
+    ).expanduser()
+    if hermes_home.parent.name == "profiles":
+        hermes_home = hermes_home.parent.parent
+    run_root = os.environ.setdefault(
+        "HERMES_GPT56_RUN_ROOT", str(hermes_home / "runtime/gpt56-ultracode/runs")
     )
+    os.environ.setdefault("HERMES_GPT56_AUTH_SOURCE", str(Path(run_root).parent / "auth.json"))
     path = os.environ.get("PATH", "")
     entries = [
         entry
@@ -475,44 +500,50 @@ def _pre_llm_call(**kwargs: Any) -> dict[str, Any] | str | None:
 
 
 def register(ctx) -> None:
-    _configure_worker_runtime()
-    ctx.register_tool(
-        "ultracode_workflow",
-        "ultracode",
-        WORKFLOW_SCHEMA,
-        workflow_handler,
-        description=WORKFLOW_SCHEMA["description"],
-        emoji="🧭",
-    )
-    ctx.register_tool(
-        "ultracode_node",
-        "ultracode",
-        NODE_SCHEMA,
-        node_handler,
-        description=NODE_SCHEMA["description"],
-        emoji="🔒",
-    )
-    ctx.register_command("ultracode", command_handler, description="Control Ultracode workflows")
-    ctx.register_command(
-        "gpt56-dynamyicworkflow",
-        command_handler,
-        description="Compatibility alias for /ultracode",
-    )
-    if callable(getattr(ctx, "register_cli_command", None)):
-        ctx.register_cli_command(
+    current_health = health()
+    if not current_health["ok"]:
+        raise RuntimeError("gpt56-ultracode requires the Hermes Kanban plugin API")
+    worker_profile = getattr(ctx, "profile_name", "default") in _runtime.PROFILE_MODES
+    if worker_profile:
+        _configure_worker_runtime()
+        ctx.register_tool(
+            "ultracode_node",
             "ultracode",
-            help="Control Ultracode workflows",
-            setup_fn=_setup_cli,
+            NODE_SCHEMA,
+            node_handler,
+            description=NODE_SCHEMA["description"],
+            emoji="🔒",
         )
+    else:
+        ctx.register_tool(
+            "ultracode_workflow",
+            "ultracode",
+            WORKFLOW_SCHEMA,
+            workflow_handler,
+            description=WORKFLOW_SCHEMA["description"],
+            emoji="🧭",
+        )
+        ctx.register_command("ultracode", command_handler, description="Control Ultracode workflows")
+        ctx.register_command(
+            "gpt56-dynamyicworkflow",
+            command_handler,
+            description="Compatibility alias for /ultracode",
+        )
+        if callable(getattr(ctx, "register_cli_command", None)):
+            ctx.register_cli_command(
+                "ultracode",
+                help="Control Ultracode workflows",
+                setup_fn=_setup_cli,
+            )
     ctx.register_hook("pre_tool_call", pre_tool_call)
     ctx.register_hook("post_tool_call", post_tool_call)
-    ctx.register_hook("pre_llm_call", _pre_llm_call)
+    ctx.register_hook("pre_llm_call", leaf_context if worker_profile else _pre_llm_call)
     ctx.register_hook("post_api_request", record_api_usage)
-    ctx.register_hook("post_llm_call", enforce_token_budget)
+    ctx.register_hook("post_llm_call", adopt_assistant_completion)
     ctx.register_hook("on_session_end", record_session_usage)
-    ctx.register_hook("kanban_task_claimed", lifecycle_observe)
     ctx.register_hook("kanban_task_completed", lifecycle_observe)
     ctx.register_hook("kanban_task_blocked", lifecycle_observe)
-    skill = Path(__file__).resolve().parent / "skills/gpt56-ultracode/SKILL.md"
-    if skill.is_file() and callable(getattr(ctx, "register_skill", None)):
-        ctx.register_skill("gpt56-ultracode", skill)
+    if not worker_profile:
+        skill = Path(__file__).resolve().parent / "skills/gpt56-ultracode/SKILL.md"
+        if skill.is_file() and callable(getattr(ctx, "register_skill", None)):
+            ctx.register_skill("gpt56-ultracode", skill)

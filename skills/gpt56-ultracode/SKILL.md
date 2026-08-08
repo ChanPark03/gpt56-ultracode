@@ -1,13 +1,15 @@
 ---
 name: gpt56-ultracode
-description: Use when gpt56-ultracode, /ultracode, or /gpt56-dynamyicworkflow is invoked, or when a finite task needs adaptive multi-agent execution with durable state.
+description: Use when a direct human invokes gpt56-ultracode, /ultracode, or /gpt56-dynamyicworkflow.
 ---
 
 # GPT-5.6 Ultracode
 
 ## Contract
 
-The plugin runtime owns execution. Main compiles the next finite workflow, starts it, returns control to the user, and consumes one terminal result. Main is not the scheduler.
+The plugin runtime owns execution. Main compiles the next useful dynamic workflow, starts it, returns control to the user, and consumes one terminal result. Main is not the scheduler.
+
+Enter Ultracode only from a direct human request, never from a hook, cron, worker, or subagent message.
 
 Use the existing Hermes-native primitives only:
 
@@ -36,7 +38,7 @@ Use direct tools for one local edit, one command, or one read-only lookup. Do no
 ## Main loop
 
 1. Inspect the goal, repository state, approval boundary, and required evidence.
-2. Compile only the next useful finite workflow. Do not pre-plan speculative later waves.
+2. Compile only the next useful workflow. Do not pre-plan speculative later waves.
 3. Call `ultracode_workflow(action="preview", ...)` and review the exact immutable graph and budget.
 4. Start with the returned approval token.
 5. Launch exactly the returned `background_handoff.argv` once through `terminal` with `background=true` and `notify_on_complete=true`.
@@ -46,7 +48,11 @@ Use direct tools for one local edit, one command, or one read-only lookup. Do no
 
 Do not call `process.wait`, `process.poll`, or `process.log` for an Ultracode watcher. The plugin blocks foreground watchers and manual waiting. Do not read worker logs to supervise progress.
 
+Saved workflows use `saved_scope="project"` or `"personal"`; project definitions win on a name conflict. `arguments` may be any JSON value and binds before preview approval.
+
 ## Workflow shape
+
+Set `max_active` to the widest ready sibling wave required by the current graph, capped at 16. Never allocate a fixed worker pool.
 
 Every non-trivial workflow has exactly one terminal `return`:
 
@@ -113,20 +119,19 @@ Declare the smallest structured contract needed downstream. Typical keys:
 - `items`: runtime list consumed by `map` or `pipeline`
 - `progress_key`: monotonic loop progress
 
-Workers must complete through `ultracode_node` or the installed `worker_cli.py` bridge. Output values are redacted and digested durably. A summary is a compact handoff, not a replacement for declared outputs.
+Workers complete through `ultracode_node`, the installed `worker_cli.py` bridge, or an exact final JSON completion envelope adopted by the app-server hook. Output values are redacted and digested durably. A summary is a compact handoff, not a replacement for declared outputs.
 
-## Budgets and failure
+## Telemetry, limits, and failure
 
-Keep budgets finite:
+Keep these distinct:
 
-- physical node and active-node ceilings,
-- elapsed and per-node runtime,
-- bounded read-node retries,
-- no automatic retry for writes,
-- token and context limits,
-- bounded loop iterations and proof of progress.
+- `max_physical_nodes` bounds the projected worst case, including every declared retry, up to 1,000, while `max_active` caps concurrent leaves up to 16; both are official-compatible hard limits,
+- per-node runtime, retries, loop iterations, no-progress, provider limits, approvals, cancellation, and tool allowlists remain real controls,
+- token, context-size, workflow elapsed, projected runtime, and `size_guideline` values are telemetry/advisories and never reject or overturn successful work,
+- this opt-in Ultracode path preserves projections but hides the redundant `Large workflow` warning; non-Ultracode warning surfaces warn above the default 25-agent bound or at/above an explicit guideline.
 
-Codex app-server leaves use private homes under the shared `~/.hermes/runtime/gpt56-ultracode/runs` state root and report exact rollout token totals at completion. If the limit is exceeded, completion is blocked. Runtime estimates remain fallback evidence, never a claim of observed usage.
+
+Codex app-server leaves use private homes under the shared `~/.hermes/runtime/gpt56-ultracode/runs` state root. A valid completion is durably accepted before final rollout accounting; accounting failure or advisory overshoot cannot reverse it. Runtime estimates remain fallback evidence, never a claim of observed usage.
 
 Classify failures:
 
@@ -135,7 +140,7 @@ Classify failures:
 - approval needed: `WAITING_APPROVAL`,
 - missing human input or capability: structured `BLOCKED`,
 - repeated loop state or no progress: `NO_PROGRESS`,
-- safety or budget ceiling: fail closed.
+- official agent ceiling: fail closed.
 
 Do not convert contradictory review evidence into `DONE`. Workflow execution may finish while the returned semantic verdict is `changes_required`; Main must report or replan from that value.
 
@@ -145,8 +150,8 @@ Use `ultracode_workflow` for `status`, `pause`, `resume`, `stop`, `restart`, `ca
 
 - `pause`: stop scheduling new nodes.
 - `stop`: terminate owned workers and preserve resumable state.
-- `resume`: continue the same generation where safe.
-- `restart`: create a new fenced generation for the selected node.
+- `resume`: after pause, continue held cards; after hard stop, reuse only the contiguous completed prefix and rerun from the first incomplete agent.
+- `restart`: pass the selected physical `task_id` to stop and relaunch exactly that running agent in one control action; pending PID handoff is retried durably by reconcile/status polling.
 - `cancel`: terminal operator action.
 
 Do not infer successful termination from a signal request. Trust the runtime's fenced terminal state.

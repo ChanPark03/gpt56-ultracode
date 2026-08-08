@@ -70,7 +70,7 @@ def control(workflow_id: str, payload: dict[str, Any] = Body(...), board: str | 
         "pause": {"action", "reason"},
         "stop": {"action", "node_id", "reason"},
         "resume": {"action", "reason"},
-        "restart": {"action", "node_id", "reason"},
+        "restart": {"action", "node_id", "task_id", "reason"},
         "cancel": {"action", "reason"},
         "approve": {"action", "node_id", "approval_scope"},
     }[action]
@@ -84,6 +84,7 @@ def control(workflow_id: str, payload: dict[str, Any] = Body(...), board: str | 
         workflow_id,
         action,
         node_id=payload.get("node_id"),
+        task_id=payload.get("task_id"),
         approval_scope=payload.get("approval_scope"),
         reason=payload.get("reason"),
         board=board,

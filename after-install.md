@@ -2,7 +2,8 @@
 
 The plugin is installed but remains disabled by default.
 
-Enable the plugin; it registers the bundled skill automatically:
+Enable the plugin; the runtime installer links the bundled skill into the global
+`autonomous-ai-agents/gpt56-ultracode` category and wires the worker profiles:
 
 ```bash
 hermes plugins enable gpt56-ultracode-runtime

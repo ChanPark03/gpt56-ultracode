@@ -68,7 +68,11 @@ if [ -n "${HERMES_KANBAN_TASK:-}" ]; then
   template_home=${HERMES_GPT56_CODEX_HOME:-"$script_dir/../../codex-ultracode-home"}
   test -f "$template_home/AGENTS.md"
   test -f "$template_home/config.toml"
-  test -e "$template_home/auth.json"
+  auth_source=${HERMES_GPT56_AUTH_SOURCE:-}
+  if [ -z "$auth_source" ] || [ ! -f "$auth_source" ]; then
+    echo "gpt56-codex: HERMES_GPT56_AUTH_SOURCE must name the installed Codex auth file" >&2
+    exit 66
+  fi
   run_id=${HERMES_KANBAN_RUN_ID:-}
   if [ -z "$run_id" ]; then
     echo "gpt56-codex: HERMES_KANBAN_RUN_ID is required" >&2
@@ -107,7 +111,7 @@ if [ -n "${HERMES_KANBAN_TASK:-}" ]; then
   cp "$template_home/config.toml" "$run_home/config.toml"
   ln -s "$template_home/AGENTS.md" "$run_home/AGENTS.md"
   auth_tmp="$run_home/.auth.json.$$"
-  cp "$template_home/auth.json" "$auth_tmp"
+  cp "$auth_source" "$auth_tmp"
   chmod 600 "$auth_tmp"
   mv "$auth_tmp" "$run_home/auth.json"
   export CODEX_HOME="$run_home"
