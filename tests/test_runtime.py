@@ -5827,7 +5827,7 @@ def test_plugin_manifest_is_minimal_and_valid():
 
     manifest = yaml.safe_load((PLUGIN / "plugin.yaml").read_text())
     assert manifest["name"] == "gpt56-ultracode-runtime"
-    assert manifest["version"] == "2.5.1"
+    assert manifest["version"] == "2.5.2"
     assert manifest["kind"] == "standalone"
     assert set(manifest["provides_tools"]) == {"ultracode_workflow", "ultracode_node"}
 
@@ -5846,7 +5846,7 @@ def test_dashboard_backend_and_desktop_run_view_are_wired(board):
     spec.loader.exec_module(module)
     paths = {route.path for route in module.router.routes}
     assert {"/health", "/workflows", "/workflows/{workflow_id}", "/workflows/{workflow_id}/events"} <= paths
-    assert manifest["version"] == "2.5.1"
+    assert manifest["version"] == "2.5.2"
     workflow_id = create(valid_spec(), board)["workflow_id"]
     status = runtime_module().status_workflow(workflow_id, board=board)
     result = subprocess.run(
