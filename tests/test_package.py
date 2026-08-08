@@ -103,7 +103,7 @@ def test_workflow_status_selector_returns_only_the_terminal_value(monkeypatch) -
 def test_standalone_distribution_contract() -> None:
     manifest = yaml.safe_load((ROOT / "plugin.yaml").read_text())
     assert manifest["name"] == "gpt56-ultracode-runtime"
-    assert manifest["version"] == "2.5.2"
+    assert manifest["version"] == "2.5.3"
     assert manifest["provides_commands"] == ["ultracode", "gpt56-dynamyicworkflow"]
     assert (ROOT / "README.md").is_file()
     assert (ROOT / "LICENSE").is_file()

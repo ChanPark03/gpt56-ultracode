@@ -3380,6 +3380,9 @@ def _status_workflow_unlocked(workflow_id: str, *, board: str | None = None) -> 
         terminal_at = terminal.get("at") if terminal else None
         elapsed_until = terminal_at if isinstance(terminal_at, int) else int(time.time())
         elapsed_seconds = max(0, elapsed_until - int(root.created_at))
+        logical_complete_without_terminal = terminal is None and all(
+            value in {"done", "skipped"} for value in logical.values()
+        )
         return {
             "workflow_id": workflow_id,
             "name": spec["name"],
@@ -3415,6 +3418,7 @@ def _status_workflow_unlocked(workflow_id: str, *, board: str | None = None) -> 
             "reconcile_needed": root_done_without_terminal
             or unreconciled_continue_block
             or pending_control is not None
+            or logical_complete_without_terminal
             or any(value == "pending" for value in logical.values()),
         }
     finally:

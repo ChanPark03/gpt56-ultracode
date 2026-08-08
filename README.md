@@ -1,4 +1,4 @@
-# GPT-5.6 Ultracode v2.5.2
+# GPT-5.6 Ultracode v2.5.3
 
 Private beta of a profile-bound dynamic workflow controller for [Hermes Agent](https://github.com/NousResearch/hermes-agent). Main generates a fresh task-sized graph for each request; the plugin validates and lowers that graph onto Hermes Kanban instead of choosing a canned worker pool or adding another process scheduler.
 

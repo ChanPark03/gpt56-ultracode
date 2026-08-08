@@ -5489,6 +5489,65 @@ def test_reconcile_adopts_structured_cli_completions_that_bypass_tool_hooks(boar
     assert sum(event["kind"] == "uc_completion_adopted" for event in events) == 2
 
 
+def test_workflow_watcher_recovers_raw_structured_terminal_completion(board, monkeypatch):
+    from hermes_cli import kanban_db as kb
+
+    runtime = runtime_module()
+    workflow_id = create(valid_spec(), board)["workflow_id"]
+    row = physical_rows(board, workflow_id)[0]
+    conn = kb.connect(board=board)
+    try:
+        claimed = kb.claim_task(conn, row["id"])
+        assert kb.complete_task(
+            conn,
+            row["id"],
+            summary="raw terminal completion",
+            metadata={
+                "ultracode_submission": {
+                    "verdict": "pass",
+                    "outputs": {
+                        "value": "done",
+                        "verdict": "pass",
+                        "candidate_revision": "r1",
+                    },
+                    "artifacts": [],
+                }
+            },
+            expected_run_id=claimed.current_run_id,
+        )
+    finally:
+        conn.close()
+
+    status = runtime.status_workflow(workflow_id, board=board)
+    assert status["status"] == "RUNNING"
+    assert status["nodes"] == {"inspect": "done"}
+    assert status["terminal"] is None
+    assert status["reconcile_needed"] is True
+
+    monkeypatch.setattr(runtime.time, "sleep", lambda _seconds: None)
+    notification = runtime.wait_for_workflow(
+        workflow_id,
+        board=board,
+        interval_seconds=0.001,
+        timeout_seconds=1,
+    )
+
+    assert notification["watch_status"] == "terminal"
+    assert notification["status"] == "DONE"
+    assert notification["terminal"] == {
+        "status": "DONE",
+        "reason": "all required logical nodes completed",
+    }
+    recovered = runtime.status_workflow(workflow_id, board=board)
+    assert recovered["status"] == "DONE"
+    assert recovered["terminal"]["status"] == "DONE"
+    assert recovered["terminal"]["reason"] == "all required logical nodes completed"
+    assert any(
+        event["kind"] == "uc_completion_adopted"
+        for event in runtime.workflow_events(workflow_id, board=board)
+    )
+
+
 def test_successful_app_server_final_response_auto_completes_node(board, monkeypatch):
     workflow_id = create(valid_spec(), board)["workflow_id"]
     row = physical_rows(board, workflow_id)[0]
@@ -5827,7 +5886,7 @@ def test_plugin_manifest_is_minimal_and_valid():
 
     manifest = yaml.safe_load((PLUGIN / "plugin.yaml").read_text())
     assert manifest["name"] == "gpt56-ultracode-runtime"
-    assert manifest["version"] == "2.5.2"
+    assert manifest["version"] == "2.5.3"
     assert manifest["kind"] == "standalone"
     assert set(manifest["provides_tools"]) == {"ultracode_workflow", "ultracode_node"}
 
@@ -5846,7 +5905,7 @@ def test_dashboard_backend_and_desktop_run_view_are_wired(board):
     spec.loader.exec_module(module)
     paths = {route.path for route in module.router.routes}
     assert {"/health", "/workflows", "/workflows/{workflow_id}", "/workflows/{workflow_id}/events"} <= paths
-    assert manifest["version"] == "2.5.2"
+    assert manifest["version"] == "2.5.3"
     workflow_id = create(valid_spec(), board)["workflow_id"]
     status = runtime_module().status_workflow(workflow_id, board=board)
     result = subprocess.run(

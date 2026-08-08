@@ -1,7 +1,7 @@
 # Hermes-Native Ultracode Runtime — Design
 
 **Date:** 2026-08-05
-**Status:** Runtime v2.5.2 implemented; exact-candidate verification required for acceptance
+**Status:** Runtime v2.5.3 implemented; exact-candidate verification required for acceptance
 **Target:** `gpt56-ultracode` / `/gpt56-dynamyicworkflow`
 **Boundary:** plugin-only runtime + skill over stock Hermes public plugin and Kanban surfaces
 
